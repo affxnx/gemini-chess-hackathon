@@ -15,7 +15,10 @@ pub mod zobrist;
 
 pub use board::{Position, STARTPOS_FEN};
 pub use history::HistoryTables;
-pub use movegen::{divide, generate_legal, generate_noisy, perft, perft_verify_invariants, MoveList};
+pub use movegen::{
+    divide, generate_legal, generate_noisy, generate_quiets, perft, perft_verify_invariants,
+    MoveList,
+};
 pub use search::{PvLine, SearchLimits, SearchResult, Searcher};
 pub use time_mgmt::{Clock, TimeManager};
 pub use tt::{

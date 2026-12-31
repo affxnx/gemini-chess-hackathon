@@ -1,10 +1,12 @@
-//! Staged move picker for main alpha-beta and quiescence search (strictly NO TT in qsearch).
+//! Staged zero-memset move picker for main alpha-beta and quiescence search
+//! (lazy `enemy_threats`, `generate_quiets`, `skip_remaining_quiets`, cached SEE & history score).
 
 use crate::board::Position;
 use crate::eval::PIECE_VALUES;
 use crate::history::HistoryTables;
-use crate::movegen::{generate_legal, generate_noisy, MoveList};
+use crate::movegen::{generate_legal, generate_noisy, generate_quiets, MoveList};
 use crate::types::{Move, PieceType, Square};
+use core::mem::MaybeUninit;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Stage {
@@ -41,29 +43,41 @@ impl PrevMoves {
     };
 }
 
+#[derive(Copy, Clone)]
+pub struct PickedMove {
+    pub mv: Move,
+    pub is_noisy: bool,
+    /// For noisy moves: `1` = `see_ge(0)` passed, `-1` = `see_ge(0)` failed, `0` = unchecked (TT move).
+    pub see_state: i8,
+    pub is_priority_quiet: bool,
+    /// Precomputed quiet history score (valid for `Stage::Quiet`; `0` for priority quiets/noisy).
+    pub score: i32,
+}
+
 pub struct MovePicker {
     stage: Stage,
+    skip_quiets: bool,
     tt_move: Move,
     killer1: Move,
     killer2: Move,
     counter: Move,
     list: MoveList,
-    scores: [i32; 256],
+    scores: [MaybeUninit<i32>; 256],
     idx: usize,
-    bad_noisy: [Move; 64],
+    bad_noisy: [MaybeUninit<Move>; 64],
     bad_len: usize,
     bad_idx: usize,
-    enemy_threats: u64,
+    enemy_threats: Option<u64>,
     prev: PrevMoves,
 }
 
 impl MovePicker {
+    #[inline]
     pub fn new(
         pos: &Position,
         hist: &HistoryTables,
         ply: usize,
         tt_move: Move,
-        enemy_threats: u64,
         prev: PrevMoves,
     ) -> Self {
         let valid_tt = if !tt_move.is_none() && pos.is_legal_move(tt_move) {
@@ -83,32 +97,57 @@ impl MovePicker {
             } else {
                 Stage::GenNoisy
             },
+            skip_quiets: false,
             tt_move: valid_tt,
             killer1: k1,
             killer2: k2,
             counter,
             list: MoveList::new(),
-            scores: [0; 256],
+            scores: [MaybeUninit::uninit(); 256],
             idx: 0,
-            bad_noisy: [Move::NONE; 64],
+            bad_noisy: [MaybeUninit::uninit(); 64],
             bad_len: 0,
             bad_idx: 0,
-            enemy_threats,
+            enemy_threats: None,
             prev,
         }
     }
 
     #[inline(always)]
-    fn pick_best(&mut self) -> Option<Move> {
+    pub fn enemy_threats(&mut self, pos: &Position) -> u64 {
+        if let Some(t) = self.enemy_threats {
+            t
+        } else {
+            let t = pos.enemy_attack_map(pos.side.flip());
+            self.enemy_threats = Some(t);
+            t
+        }
+    }
+
+    #[inline(always)]
+    pub fn skip_remaining_quiets(&mut self) {
+        self.skip_quiets = true;
+        match self.stage {
+            Stage::Killer1 | Stage::Killer2 | Stage::CounterMove | Stage::GenQuiet | Stage::Quiet => {
+                self.bad_idx = 0;
+                self.stage = Stage::BadNoisy;
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(always)]
+    fn pick_best(&mut self) -> Option<(Move, i32)> {
         let n = self.list.len();
         if self.idx >= n {
             return None;
         }
         let mut best = self.idx;
-        let mut best_score = self.scores[self.idx];
+        let mut best_score = unsafe { self.scores[self.idx].assume_init() };
         for j in (self.idx + 1)..n {
-            if self.scores[j] > best_score {
-                best_score = self.scores[j];
+            let sc = unsafe { self.scores[j].assume_init() };
+            if sc > best_score {
+                best_score = sc;
                 best = j;
             }
         }
@@ -118,7 +157,7 @@ impl MovePicker {
         }
         let mv = self.list.get(self.idx);
         self.idx += 1;
-        Some(mv)
+        Some((mv, best_score))
     }
 
     #[inline(always)]
@@ -146,13 +185,19 @@ impl MovePicker {
         vic_val * 16 + promo_bonus + cap_hist
     }
 
-    pub fn next(&mut self, pos: &Position, hist: &HistoryTables) -> Option<(Move, bool)> {
+    pub fn next(&mut self, pos: &Position, hist: &HistoryTables) -> Option<PickedMove> {
         loop {
             match self.stage {
                 Stage::TTMove => {
                     self.stage = Stage::GenNoisy;
                     if !self.tt_move.is_none() {
-                        return Some((self.tt_move, self.tt_move.is_noisy()));
+                        return Some(PickedMove {
+                            mv: self.tt_move,
+                            is_noisy: self.tt_move.is_noisy(),
+                            see_state: 0,
+                            is_priority_quiet: false,
+                            score: 0,
+                        });
                     }
                 }
                 Stage::GenNoisy => {
@@ -160,36 +205,59 @@ impl MovePicker {
                     self.idx = 0;
                     for i in 0..self.list.len() {
                         let mv = self.list.get(i);
-                        self.scores[i] = Self::score_noisy(pos, hist, mv);
+                        self.scores[i].write(Self::score_noisy(pos, hist, mv));
                     }
                     self.stage = Stage::GoodNoisy;
                 }
                 Stage::GoodNoisy => {
-                    while let Some(mv) = self.pick_best() {
+                    while let Some((mv, _)) = self.pick_best() {
                         if mv == self.tt_move {
                             continue;
                         }
                         if pos.see_ge(mv, 0) {
-                            return Some((mv, true));
+                            return Some(PickedMove {
+                                mv,
+                                is_noisy: true,
+                                see_state: 1,
+                                is_priority_quiet: false,
+                                score: 0,
+                            });
                         } else if self.bad_len < self.bad_noisy.len() {
-                            self.bad_noisy[self.bad_len] = mv;
+                            self.bad_noisy[self.bad_len].write(mv);
                             self.bad_len += 1;
                         }
                     }
-                    self.stage = Stage::Killer1;
+                    if self.skip_quiets {
+                        self.bad_idx = 0;
+                        self.stage = Stage::BadNoisy;
+                    } else {
+                        self.stage = Stage::Killer1;
+                    }
                 }
                 Stage::Killer1 => {
+                    if self.skip_quiets {
+                        self.bad_idx = 0;
+                        self.stage = Stage::BadNoisy;
+                        continue;
+                    }
                     self.stage = Stage::Killer2;
                     let k = self.killer1;
-                    if !k.is_none()
-                        && k != self.tt_move
-                        && !k.is_noisy()
-                        && pos.is_legal_move(k)
-                    {
-                        return Some((k, false));
+                    if !k.is_none() && k != self.tt_move && !k.is_noisy() && pos.is_legal_move(k) {
+                        return Some(PickedMove {
+                            mv: k,
+                            is_noisy: false,
+                            see_state: 0,
+                            is_priority_quiet: true,
+                            score: 0,
+                        });
                     }
                 }
                 Stage::Killer2 => {
+                    if self.skip_quiets {
+                        self.bad_idx = 0;
+                        self.stage = Stage::BadNoisy;
+                        continue;
+                    }
                     self.stage = Stage::CounterMove;
                     let k = self.killer2;
                     if !k.is_none()
@@ -198,10 +266,21 @@ impl MovePicker {
                         && !k.is_noisy()
                         && pos.is_legal_move(k)
                     {
-                        return Some((k, false));
+                        return Some(PickedMove {
+                            mv: k,
+                            is_noisy: false,
+                            see_state: 0,
+                            is_priority_quiet: true,
+                            score: 0,
+                        });
                     }
                 }
                 Stage::CounterMove => {
+                    if self.skip_quiets {
+                        self.bad_idx = 0;
+                        self.stage = Stage::BadNoisy;
+                        continue;
+                    }
                     self.stage = Stage::GenQuiet;
                     let c = self.counter;
                     if !c.is_none()
@@ -211,26 +290,37 @@ impl MovePicker {
                         && !c.is_noisy()
                         && pos.is_legal_move(c)
                     {
-                        return Some((c, false));
+                        return Some(PickedMove {
+                            mv: c,
+                            is_noisy: false,
+                            see_state: 0,
+                            is_priority_quiet: true,
+                            score: 0,
+                        });
                     }
                 }
                 Stage::GenQuiet => {
-                    generate_legal(pos, &mut self.list);
+                    if self.skip_quiets {
+                        self.bad_idx = 0;
+                        self.stage = Stage::BadNoisy;
+                        continue;
+                    }
+                    let threats = self.enemy_threats(pos);
+                    generate_quiets(pos, &mut self.list);
                     self.idx = 0;
                     let side = pos.side;
                     for i in 0..self.list.len() {
                         let mv = self.list.get(i);
-                        if mv.is_noisy()
-                            || mv == self.tt_move
+                        if mv == self.tt_move
                             || mv == self.killer1
                             || mv == self.killer2
                             || mv == self.counter
                         {
-                            self.scores[i] = i32::MIN;
+                            self.scores[i].write(i32::MIN);
                             continue;
                         }
                         let pt = pos.piece_at(mv.from()).piece_type();
-                        let s = hist.main_and_threat_score(side, pt, mv, self.enemy_threats)
+                        let s = hist.main_and_threat_score(side, pt, mv, threats)
                             + hist.cont_score(
                                 side,
                                 pt,
@@ -240,30 +330,46 @@ impl MovePicker {
                                 self.prev.prev4,
                                 self.prev.prev6,
                             );
-                        self.scores[i] = s;
+                        self.scores[i].write(s);
                     }
                     self.stage = Stage::Quiet;
                 }
                 Stage::Quiet => {
-                    while let Some(mv) = self.pick_best() {
-                        if mv.is_noisy()
-                            || mv == self.tt_move
+                    if self.skip_quiets {
+                        self.bad_idx = 0;
+                        self.stage = Stage::BadNoisy;
+                        continue;
+                    }
+                    while let Some((mv, score)) = self.pick_best() {
+                        if mv == self.tt_move
                             || mv == self.killer1
                             || mv == self.killer2
                             || mv == self.counter
                         {
                             continue;
                         }
-                        return Some((mv, false));
+                        return Some(PickedMove {
+                            mv,
+                            is_noisy: false,
+                            see_state: 0,
+                            is_priority_quiet: false,
+                            score,
+                        });
                     }
                     self.bad_idx = 0;
                     self.stage = Stage::BadNoisy;
                 }
                 Stage::BadNoisy => {
                     if self.bad_idx < self.bad_len {
-                        let mv = self.bad_noisy[self.bad_idx];
+                        let mv = unsafe { self.bad_noisy[self.bad_idx].assume_init() };
                         self.bad_idx += 1;
-                        return Some((mv, true));
+                        return Some(PickedMove {
+                            mv,
+                            is_noisy: true,
+                            see_state: -1,
+                            is_priority_quiet: false,
+                            score: 0,
+                        });
                     }
                     self.stage = Stage::Done;
                 }
@@ -271,23 +377,18 @@ impl MovePicker {
             }
         }
     }
-
-    /// Returns true if `mv` is one of the priority quiet moves (killer1, killer2, counter).
-    #[inline(always)]
-    pub fn is_priority_quiet(&self, mv: Move) -> bool {
-        mv == self.killer1 || mv == self.killer2 || mv == self.counter
-    }
 }
 
-/// Quiescence move picker (noisy only, or all evasions when in check; NO TT lookups).
+/// Quiescence move picker (noisy only, or all evasions when in check; NO TT lookups, zero memset).
 pub struct QMovePicker {
     list: MoveList,
-    scores: [i32; 256],
+    scores: [MaybeUninit<i32>; 256],
     idx: usize,
     in_check: bool,
 }
 
 impl QMovePicker {
+    #[inline]
     pub fn new(pos: &Position, hist: &HistoryTables, in_check: bool) -> Self {
         let mut list = MoveList::new();
         if in_check {
@@ -295,14 +396,15 @@ impl QMovePicker {
         } else {
             generate_noisy(pos, &mut list);
         }
-        let mut scores = [0i32; 256];
+        let mut scores = [MaybeUninit::uninit(); 256];
         for i in 0..list.len() {
             let mv = list.get(i);
-            scores[i] = if mv.is_noisy() {
+            let s = if mv.is_noisy() {
                 100_000 + MovePicker::score_noisy(pos, hist, mv)
             } else {
                 0
             };
+            scores[i].write(s);
         }
         Self {
             list,
@@ -322,10 +424,11 @@ impl QMovePicker {
         let n = self.list.len();
         while self.idx < n {
             let mut best = self.idx;
-            let mut best_score = self.scores[self.idx];
+            let mut best_score = unsafe { self.scores[self.idx].assume_init() };
             for j in (self.idx + 1)..n {
-                if self.scores[j] > best_score {
-                    best_score = self.scores[j];
+                let sc = unsafe { self.scores[j].assume_init() };
+                if sc > best_score {
+                    best_score = sc;
                     best = j;
                 }
             }

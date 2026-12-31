@@ -8,10 +8,15 @@ use crate::types::{
     more_than_one, pop_lsb, CastlingRights, Color, Move, PieceType, Square, NOT_FILE_A, NOT_FILE_H,
     RANK_2, RANK_7,
 };
+use core::mem::MaybeUninit;
 
-/// Fixed-capacity stack-allocated move list (zero heap allocations).
+const MODE_ALL: u8 = 0;
+const MODE_NOISY: u8 = 1;
+const MODE_QUIET: u8 = 2;
+
+/// Fixed-capacity stack-allocated move list (zero heap allocations, zero memset on init).
 pub struct MoveList {
-    moves: [Move; 256],
+    moves: [MaybeUninit<Move>; 256],
     len: usize,
 }
 
@@ -25,7 +30,7 @@ impl MoveList {
     #[inline(always)]
     pub const fn new() -> Self {
         Self {
-            moves: [Move::NONE; 256],
+            moves: [MaybeUninit::uninit(); 256],
             len: 0,
         }
     }
@@ -48,27 +53,29 @@ impl MoveList {
     #[inline(always)]
     pub fn push(&mut self, mv: Move) {
         debug_assert!(self.len < 256);
-        self.moves[self.len] = mv;
+        self.moves[self.len].write(mv);
         self.len += 1;
     }
 
     #[inline(always)]
     pub fn as_slice(&self) -> &[Move] {
-        &self.moves[..self.len]
+        unsafe { core::slice::from_raw_parts(self.moves.as_ptr() as *const Move, self.len) }
     }
 
     #[inline(always)]
     pub fn as_mut_slice(&mut self) -> &mut [Move] {
-        &mut self.moves[..self.len]
+        unsafe { core::slice::from_raw_parts_mut(self.moves.as_mut_ptr() as *mut Move, self.len) }
     }
 
     #[inline(always)]
     pub fn get(&self, idx: usize) -> Move {
-        self.moves[idx]
+        debug_assert!(idx < self.len);
+        unsafe { self.moves[idx].assume_init() }
     }
 
     #[inline(always)]
     pub fn swap(&mut self, a: usize, b: usize) {
+        debug_assert!(a < self.len && b < self.len);
         self.moves.swap(a, b);
     }
 }
@@ -116,17 +123,23 @@ fn push_promotions(list: &mut MoveList, from: Square, to: Square, is_capture: bo
 /// Generate all strictly legal moves into `list`.
 #[inline]
 pub fn generate_legal(pos: &Position, list: &mut MoveList) {
-    generate_impl::<false>(pos, list);
+    generate_impl::<MODE_ALL>(pos, list);
 }
 
 /// Generate all strictly legal noisy moves (captures, en passant, promotions).
 #[inline]
 pub fn generate_noisy(pos: &Position, list: &mut MoveList) {
-    generate_impl::<true>(pos, list);
+    generate_impl::<MODE_NOISY>(pos, list);
+}
+
+/// Generate all strictly legal quiet moves (non-captures, non-promotions, including castling).
+#[inline]
+pub fn generate_quiets(pos: &Position, list: &mut MoveList) {
+    generate_impl::<MODE_QUIET>(pos, list);
 }
 
 #[inline]
-fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
+fn generate_impl<const MODE: u8>(pos: &Position, list: &mut MoveList) {
     list.clear();
     let us = pos.side;
     let them = us.flip();
@@ -137,15 +150,16 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
     let ksq = pos.king_square(us);
     let occ_no_king = occ ^ ksq.bit();
 
-    // 1. King moves (always generated; checked against occupancy without our king to avoid x-ray misses).
-    let mut k_moves = king_attacks(ksq) & !us_bb;
-    if NOISY_ONLY {
-        k_moves &= them_bb;
-    }
+    // 1. King moves.
+    let mut k_moves = match MODE {
+        MODE_NOISY => king_attacks(ksq) & them_bb,
+        MODE_QUIET => king_attacks(ksq) & empty,
+        _ => king_attacks(ksq) & !us_bb,
+    };
     while k_moves != 0 {
         let to = pop_lsb(&mut k_moves);
         if !pos.is_square_attacked(to, them, occ_no_king) {
-            let flag = if (them_bb & to.bit()) != 0 {
+            let flag = if MODE != MODE_QUIET && (them_bb & to.bit()) != 0 {
                 Move::FLAG_CAPTURE
             } else {
                 Move::FLAG_QUIET
@@ -159,7 +173,6 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
         return;
     }
 
-    // Target mask for non-king pieces: all squares normally, or block+checker in single check.
     let (target_mask, in_single_check, checker_sq) = if pos.checkers != 0 {
         let csq = Square(pos.checkers.trailing_zeros() as u8);
         (between(ksq, csq) | csq.bit(), true, csq)
@@ -167,10 +180,10 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
         (!0u64, false, Square(0))
     };
 
-    let move_targets = if NOISY_ONLY {
-        target_mask & them_bb
-    } else {
-        target_mask & !us_bb
+    let move_targets = match MODE {
+        MODE_NOISY => target_mask & them_bb,
+        MODE_QUIET => target_mask & empty,
+        _ => target_mask & !us_bb,
     };
 
     let pinned = pos.pinned;
@@ -190,7 +203,6 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
         };
         let is_promo = (from.bit() & promo_rank_mask) != 0;
 
-        // Pawn pushes (single push for promos included even in NOISY_ONLY mode).
         let push_sq = if us == Color::White {
             Square(from.0 + 8)
         } else {
@@ -198,14 +210,19 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
         };
         let push_bit = push_sq.bit();
         if (empty & push_bit) != 0 {
-            if (!NOISY_ONLY || is_promo) && (push_bit & target_mask & pin_mask) != 0 {
+            let emit_push = match MODE {
+                MODE_NOISY => is_promo,
+                MODE_QUIET => !is_promo,
+                _ => true,
+            };
+            if emit_push && (push_bit & target_mask & pin_mask) != 0 {
                 if is_promo {
                     push_promotions(list, from, push_sq, false);
                 } else {
                     list.push(Move::new(from, push_sq, Move::FLAG_QUIET));
                 }
             }
-            if !NOISY_ONLY && (from.bit() & double_start_mask) != 0 {
+            if MODE != MODE_NOISY && (from.bit() & double_start_mask) != 0 {
                 let d_sq = if us == Color::White {
                     Square(from.0 + 16)
                 } else {
@@ -218,40 +235,43 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
             }
         }
 
-        // Standard pawn captures.
-        let mut caps = pawn_attacks(us, from) & them_bb & target_mask & pin_mask;
-        while caps != 0 {
-            let to = pop_lsb(&mut caps);
-            if is_promo {
-                push_promotions(list, from, to, true);
-            } else {
-                list.push(Move::new(from, to, Move::FLAG_CAPTURE));
+        if MODE != MODE_QUIET {
+            let mut caps = pawn_attacks(us, from) & them_bb & target_mask & pin_mask;
+            while caps != 0 {
+                let to = pop_lsb(&mut caps);
+                if is_promo {
+                    push_promotions(list, from, to, true);
+                } else {
+                    list.push(Move::new(from, to, Move::FLAG_CAPTURE));
+                }
             }
         }
     }
 
     // En passant captures.
-    if let Some(ep_sq) = pos.ep_sq {
-        let ep_cap_sq = if us == Color::White {
-            Square(ep_sq.0 - 8)
-        } else {
-            Square(ep_sq.0 + 8)
-        };
-        let ep_allowed_in_check =
-            !in_single_check || checker_sq == ep_cap_sq || (between(ksq, checker_sq) & ep_sq.bit()) != 0;
-        if ep_allowed_in_check {
-            let mut ep_from_bb = pawn_attacks(them, ep_sq) & pawns;
-            // Guard against wraparound bits (already absent in PAWN_ATTACKS, double-safe via mask).
-            let file_mask = match ep_sq.file() {
-                0 => NOT_FILE_H,
-                7 => NOT_FILE_A,
-                _ => !0u64,
+    if MODE != MODE_QUIET {
+        if let Some(ep_sq) = pos.ep_sq {
+            let ep_cap_sq = if us == Color::White {
+                Square(ep_sq.0 - 8)
+            } else {
+                Square(ep_sq.0 + 8)
             };
-            ep_from_bb &= file_mask;
-            while ep_from_bb != 0 {
-                let from = pop_lsb(&mut ep_from_bb);
-                if is_ep_legal(pos, ksq, from, ep_sq) {
-                    list.push(Move::new(from, ep_sq, Move::FLAG_EN_PASSANT));
+            let ep_allowed_in_check = !in_single_check
+                || checker_sq == ep_cap_sq
+                || (between(ksq, checker_sq) & ep_sq.bit()) != 0;
+            if ep_allowed_in_check {
+                let mut ep_from_bb = pawn_attacks(them, ep_sq) & pawns;
+                let file_mask = match ep_sq.file() {
+                    0 => NOT_FILE_H,
+                    7 => NOT_FILE_A,
+                    _ => !0u64,
+                };
+                ep_from_bb &= file_mask;
+                while ep_from_bb != 0 {
+                    let from = pop_lsb(&mut ep_from_bb);
+                    if is_ep_legal(pos, ksq, from, ep_sq) {
+                        list.push(Move::new(from, ep_sq, Move::FLAG_EN_PASSANT));
+                    }
                 }
             }
         }
@@ -264,7 +284,7 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
         let mut targets = knight_attacks(from) & move_targets;
         while targets != 0 {
             let to = pop_lsb(&mut targets);
-            let flag = if (them_bb & to.bit()) != 0 {
+            let flag = if MODE != MODE_QUIET && (them_bb & to.bit()) != 0 {
                 Move::FLAG_CAPTURE
             } else {
                 Move::FLAG_QUIET
@@ -285,7 +305,7 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
         let mut targets = bishop_attacks(from, occ) & move_targets & pin_mask;
         while targets != 0 {
             let to = pop_lsb(&mut targets);
-            let flag = if (them_bb & to.bit()) != 0 {
+            let flag = if MODE != MODE_QUIET && (them_bb & to.bit()) != 0 {
                 Move::FLAG_CAPTURE
             } else {
                 Move::FLAG_QUIET
@@ -306,7 +326,7 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
         let mut targets = rook_attacks(from, occ) & move_targets & pin_mask;
         while targets != 0 {
             let to = pop_lsb(&mut targets);
-            let flag = if (them_bb & to.bit()) != 0 {
+            let flag = if MODE != MODE_QUIET && (them_bb & to.bit()) != 0 {
                 Move::FLAG_CAPTURE
             } else {
                 Move::FLAG_QUIET
@@ -315,8 +335,8 @@ fn generate_impl<const NOISY_ONLY: bool>(pos: &Position, list: &mut MoveList) {
         }
     }
 
-    // 6. Castling (only when not in check and not noisy-only).
-    if !NOISY_ONLY && !in_single_check {
+    // 6. Castling.
+    if MODE != MODE_NOISY && !in_single_check {
         if us == Color::White {
             if pos.castling.has(CastlingRights::WK)
                 && (occ & 0x60) == 0

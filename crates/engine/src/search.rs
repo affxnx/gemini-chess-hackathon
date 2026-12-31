@@ -1,11 +1,14 @@
-//! Milestone 2B: Core Grandmaster alpha-beta search.
+//! Milestone 2C: Grandmaster alpha-beta search with:
 //! - Const-generic `negamax<const IS_PV: bool, const ROOT: bool>`
 //! - PVS, Aspiration Windows, Check Extensions, IIR (`d >= 3`)
 //! - QSearch with stand-pat, delta pruning, SEE pruning, legal check evasions (ZERO recursive TT!)
 //! - Residual Correction History + TT eval refinement + `improving` flag
-//! - Reverse Futility Pruning (RFP), Razoring, Null Move Pruning + Verification (`d >= 12`)
-//! - Staged `MovePicker`, WASM-safe `Clock`, Node-Fraction `TimeManager`, `< 1 ms` stop check (`& 511`)
+//! - RFP, Razoring, NMP + Verification (`d >= 12`)
+//! - Fixed-point 1024ths `tt_pv` fractional LMR + do-deeper/do-shallower re-search
+//! - LMP, Futility, History, and SEE move-loop pruning
+//! - Full quiet & capture history bonus/malus updates on beta cutoff
 
+use crate::attacks::{bishop_attacks, knight_attacks, pawn_attacks, rook_attacks};
 use crate::board::Position;
 use crate::eval::evaluate;
 use crate::history::{history_bonus, HistoryTables};
@@ -16,8 +19,23 @@ use crate::tt::{
     TranspositionTable, TTBound, MAX_PLY, SCORE_INF, SCORE_MATE, SCORE_MATE_THRESHOLD, SCORE_NONE,
 };
 use crate::types::{Move, PieceType, Square};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn lmr_table() -> &'static [[i32; 64]; 64] {
+    static TABLE: OnceLock<[[i32; 64]; 64]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [[0i32; 64]; 64];
+        for d in 1..64 {
+            for m in 1..64 {
+                let r = 0.75 + (d as f64).ln() * (m as f64).ln() / 2.25;
+                t[d][m] = (r * 1024.0) as i32;
+            }
+        }
+        t
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct SearchLimits {
@@ -477,39 +495,165 @@ impl<'a> Searcher<'a> {
             depth -= 1;
         }
 
-        let enemy_threats = pos.enemy_attack_map(pos.side.flip());
-        let mut picker = MovePicker::new(pos, &self.hist, ply, tt_move, enemy_threats, prev);
+        let lmr = lmr_table();
+        let mut direct_check_mask: Option<[u64; 6]> = None;
+
+        let mut picker = MovePicker::new(pos, &self.hist, ply, tt_move, prev);
         let mut best_score = -SCORE_INF;
         let mut best_move = Move::NONE;
         let mut legal_moves = 0u32;
+        let mut moves_searched = 0u32;
+        let mut tried_quiets: [MaybeUninit<(Move, PieceType)>; 64] = [MaybeUninit::uninit(); 64];
+        let mut tried_q_len = 0usize;
+        let mut tried_caps: [MaybeUninit<(Move, usize, PieceType)>; 32] = [MaybeUninit::uninit(); 32];
+        let mut tried_c_len = 0usize;
 
-        while let Some((mv, is_noisy)) = picker.next(pos, &self.hist) {
+        while let Some(picked) = picker.next(pos, &self.hist) {
+            let mv = picked.mv;
+            let is_noisy = picked.is_noisy;
             if !excluded.is_none() && mv == excluded {
                 continue;
             }
             legal_moves += 1;
 
             let moving = pos.piece_at(mv.from());
-            self.stack[ply].moved_pt = moving.piece_type();
+            let moving_pt = moving.piece_type();
+            let quiet_hist = picked.score;
+            let mut see_state = picked.see_state;
+
+            // Move-loop pruning (non-PV, not in check, past first searched move, non-mate).
+            if !IS_PV
+                && !ROOT
+                && !in_check
+                && moves_searched > 0
+                && best_score > -SCORE_MATE_THRESHOLD
+            {
+                let dcm = if let Some(m) = direct_check_mask {
+                    m
+                } else {
+                    let opp_ksq = pos.king_square(pos.side.flip());
+                    let occ = pos.occupancy();
+                    let b = bishop_attacks(opp_ksq, occ);
+                    let r = rook_attacks(opp_ksq, occ);
+                    let m = [
+                        pawn_attacks(pos.side.flip(), opp_ksq),
+                        knight_attacks(opp_ksq),
+                        b,
+                        r,
+                        b | r,
+                        0,
+                    ];
+                    direct_check_mask = Some(m);
+                    m
+                };
+                let direct_check = (dcm[moving_pt.index()] & mv.to().bit()) != 0;
+
+                if !is_noisy && !direct_check {
+                    // Late Move Pruning (LMP) — skip all remaining quiets immediately!
+                    let lmp_limit = (3 + depth * depth) / (2 - (improving as i32));
+                    if depth <= 6 && (moves_searched as i32) >= lmp_limit {
+                        picker.skip_remaining_quiets();
+                        continue;
+                    }
+                    // Futility Pruning — skip all remaining quiets immediately!
+                    if depth <= 7 && eval + 110 + 95 * depth <= alpha {
+                        picker.skip_remaining_quiets();
+                        continue;
+                    }
+                    // History Pruning.
+                    if depth <= 4 && !picked.is_priority_quiet && quiet_hist < -2048 * depth {
+                        continue;
+                    }
+                }
+                // SEE Pruning (skip redundant `see_ge` when GoodNoisy already passed >= 0).
+                if depth <= 8 && !mv.is_promotion() && !direct_check {
+                    if is_noisy {
+                        if see_state != 1 {
+                            let see_margin = -20 * depth * depth;
+                            if !pos.see_ge(mv, see_margin) {
+                                continue;
+                            }
+                        }
+                    } else if !pos.see_ge(mv, -60 * depth) {
+                        continue;
+                    }
+                }
+            }
+
+            let captured_pt = if mv.is_en_passant() {
+                PieceType::Pawn
+            } else if mv.is_capture() {
+                pos.piece_at(mv.to()).piece_type()
+            } else {
+                PieceType::None
+            };
+            // Resolve `is_good_noisy` lazily only if LMR will inspect it.
+            let need_lmr_see =
+                is_noisy && moves_searched >= 1 + (IS_PV as u32) && depth >= 3 && see_state == 0;
+            if need_lmr_see {
+                see_state = if pos.see_ge(mv, 0) { 1 } else { -1 };
+            }
+            let is_good_noisy = is_noisy && see_state == 1;
+
+            self.stack[ply].moved_pt = moving_pt;
             self.stack[ply].moved_piece = moving.index();
             self.stack[ply].moved_to = mv.to();
 
             pos.make_move(mv);
             self.tt.prefetch(pos.hash);
+            let gives_check = pos.in_check();
+            moves_searched += 1;
 
-            let score = if legal_moves == 1 {
+            let score = if moves_searched == 1 {
                 -self.negamax::<IS_PV, false>(pos, depth - 1, -beta, -alpha, ply + 1, false)
             } else {
+                // Fractional tt_pv LMR in 1024ths of a ply.
+                let mut r_ply = 0i32;
+                if depth >= 3 && moves_searched >= 2 + (IS_PV as u32) && !is_good_noisy {
+                    let mut r_1024 = lmr[depth.min(63) as usize][(moves_searched.min(63)) as usize];
+                    if IS_PV || tt_pv {
+                        r_1024 -= 1024;
+                    }
+                    if cut_node {
+                        r_1024 += 1024;
+                    }
+                    if !improving {
+                        r_1024 += 1024;
+                    }
+                    if gives_check || picked.is_priority_quiet {
+                        r_1024 -= 1024;
+                    }
+                    if !is_noisy {
+                        r_1024 -= ((quiet_hist * 1024) / 4096).clamp(-2048, 2048);
+                    }
+                    r_ply = (r_1024 / 1024).clamp(0, (depth - 2).max(0));
+                }
+
+                let new_depth = depth - 1;
                 let mut s = -self.negamax::<false, false>(
                     pos,
-                    depth - 1,
+                    new_depth - r_ply,
                     -alpha - 1,
                     -alpha,
                     ply + 1,
                     true,
                 );
+                // Re-search at full depth if LMR failed high (with do-deeper/do-shallower check).
+                if r_ply > 0 && s > alpha && !self.aborted {
+                    let do_deeper = s > best_score + 40 + 2 * new_depth;
+                    let do_shallower = s < best_score + new_depth;
+                    let re_depth = (new_depth + (do_deeper as i32) - (do_shallower as i32)).max(1);
+                    s = -self.negamax::<false, false>(
+                        pos,
+                        re_depth,
+                        -alpha - 1,
+                        -alpha,
+                        ply + 1,
+                        !cut_node,
+                    );
+                }
                 if IS_PV && s > alpha && s < beta && !self.aborted {
-                    s = -self.negamax::<true, false>(pos, depth - 1, -beta, -alpha, ply + 1, false);
+                    s = -self.negamax::<true, false>(pos, new_depth, -beta, -alpha, ply + 1, false);
                 }
                 s
             };
@@ -537,25 +681,55 @@ impl<'a> Searcher<'a> {
                         self.stack[ply].pv_len = copy_len + 1;
                     }
                     if alpha >= beta {
+                        let bonus = history_bonus(depth);
                         if !is_noisy {
+                            let threats = picker.enemy_threats(pos);
                             self.hist.add_killer(ply, mv);
                             self.hist.set_counter_move(prev.prev1_piece, prev.prev1_to, mv);
-                            let bonus = history_bonus(depth);
                             self.hist.update_quiet(
                                 pos.side,
-                                moving.piece_type(),
+                                moving_pt,
                                 mv,
-                                enemy_threats,
+                                threats,
                                 prev.prev1,
                                 prev.prev2,
                                 prev.prev4,
                                 prev.prev6,
                                 bonus,
                             );
+                            for idx in 0..tried_q_len {
+                                let (qmv, qpt) = unsafe { tried_quiets[idx].assume_init() };
+                                self.hist.update_quiet(
+                                    pos.side,
+                                    qpt,
+                                    qmv,
+                                    threats,
+                                    prev.prev1,
+                                    prev.prev2,
+                                    prev.prev4,
+                                    prev.prev6,
+                                    -bonus,
+                                );
+                            }
+                        } else if captured_pt != PieceType::None {
+                            self.hist
+                                .update_capture(moving.index(), mv.to(), captured_pt, bonus);
+                        }
+                        for idx in 0..tried_c_len {
+                            let (cmv, cpiece, ccap) = unsafe { tried_caps[idx].assume_init() };
+                            self.hist.update_capture(cpiece, cmv.to(), ccap, -bonus);
                         }
                         break;
                     }
                 }
+            }
+
+            if !is_noisy && tried_q_len < tried_quiets.len() {
+                tried_quiets[tried_q_len].write((mv, moving_pt));
+                tried_q_len += 1;
+            } else if is_noisy && captured_pt != PieceType::None && tried_c_len < tried_caps.len() {
+                tried_caps[tried_c_len].write((mv, moving.index(), captured_pt));
+                tried_c_len += 1;
             }
         }
 
