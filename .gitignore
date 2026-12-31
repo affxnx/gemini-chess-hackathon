@@ -1,0 +1,43 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Profiling / PGO artifacts
+*.profraw
+*.profdata
+*.pdb
+*.dSYM/
+
+# Environment & secrets (NEVER commit API keys)
+.env
+.env.*
+!.env.example
+
+# Datasets, NNUE weights & ML checkpoints (streamed via Colab / Google Drive)
+*.binpack
+*.rf32
+*.bin
+*.nnue
+*.pgn
+*.epd.gz
+*.zst
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.safetensors
+
+# Web / WASM build outputs
+node_modules/
+dist/
+.next/
+pkg/
+out/
+
+# Benchmarks & temporary files
+bench_logs/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
