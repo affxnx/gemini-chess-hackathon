@@ -146,8 +146,14 @@ impl TimeManager {
             factor *= 1.15;
         }
 
-        let target = ((self.opt_time_ms as f64) * factor.clamp(0.45, 1.85)) as u64;
-        elapsed_ms >= target.min(self.max_time_ms)
+        let target = ((self.opt_time_ms as f64) * factor.clamp(0.45, 1.65)) as u64;
+        let clamped_target = target.min(self.max_time_ms);
+        if depth >= 5 && self.opt_time_ms < self.max_time_ms {
+            let predictive = ((clamped_target * 65) / 100).max(1);
+            elapsed_ms >= predictive
+        } else {
+            elapsed_ms >= clamped_target
+        }
     }
 
     #[inline(always)]

@@ -8,6 +8,8 @@ pub mod meta;
 pub mod movegen;
 pub mod movepicker;
 pub mod search;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod smp;
 pub mod time_mgmt;
 pub mod tt;
 pub mod types;
@@ -20,6 +22,8 @@ pub use movegen::{
     MoveList,
 };
 pub use search::{PvLine, SearchLimits, SearchResult, Searcher};
+#[cfg(not(target_arch = "wasm32"))]
+pub use smp::SearchPool;
 pub use time_mgmt::{Clock, TimeManager};
 pub use tt::{
     buckets_for_mb, score_from_tt, score_to_tt, HeapTTStorage, TTBound, TTBucket, TTProbe,

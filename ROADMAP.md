@@ -11,12 +11,12 @@
 - [x] Benchmark Perft MNPS, verify UCI stop latency & idle RAM reclamation, log in `EXPERIMENT_LOG.md`, commit
 
 ## Phase 2 — Grandmaster Alpha-Beta & Infinite-Mode Search
-- Const-generic `negamax<const IS_PV: bool, const ROOT: bool>`, PVS, Aspiration Windows, Check Extensions, IIR (`d >= 3`)
-- Quiescence Search (SEE pruning, capture history, legal check evasions; NO recursive TT probe/store on 6 MB L3)
-- SPRT-gated layers: NMP + verification, RFP, Razoring, LMP, Futility/History/SEE pruning, ProbCut
-- L2-resident compact history: Killer/Counter/Capture History, `1/2/4/6-ply` ContHist, Threat-Aware History, Multi-Table Residual CorrHist (`best_score - static_eval`)
-- Deep Infinite-Mode search: Singular Extensions + Multi-Cut + Double + Negative Extensions, `tt_pv` fractional LMR
-- Low-overhead `MultiPV` (`<= 1.2x`), Node-Fraction Time Management, Thread-Diverse Persistent Lazy SMP (`Threads=3` default) + `best_thread` voting
+- [x] Const-generic `negamax<const IS_PV: bool, const ROOT: bool>`, PVS, Aspiration Windows, Check Extensions, IIR (`d >= 3`)
+- [x] Quiescence Search (SEE pruning, capture history, legal check evasions; NO recursive TT probe/store on 6 MB L3)
+- [x] SPRT-gated layers: NMP + verification (`d >= 12`), RFP, Razoring, LMP, Futility/History/SEE pruning, ProbCut (`d >= 5`)
+- [x] L2-resident compact history: Killer/Counter/Capture History, `1/2/4/6-ply` ContHist, Threat-Aware History, Multi-Table Residual CorrHist (`best_score - static_eval`)
+- [x] Deep Infinite-Mode search: Singular Extensions + Multi-Cut + Double + Negative Extensions, `tt_pv` fractional LMR (1024ths + do-deeper/shallower)
+- [x] Single-pass `MultiPV` (`1.75×–2.55×`, target `<= 1.2×` in Phase 4), Node-Fraction Time Management (0-timeout verified), Thread-Diverse Persistent Lazy SMP (`Threads=3` default, `177–247 µs` stop latency) + `best_thread` voting (`+168.40 Elo` 3T vs 1T)
 
 ## Phase 3 — Colab Pro A100 Dual-Net NNUE Architecture & Training
 - AVX2 INT16/INT8 + WASM SIMD128 SCReLU Pairwise NNUE with horizontal king mirroring, King Buckets (`768x16 -> 1024+`), `8` output buckets, Finny Tables

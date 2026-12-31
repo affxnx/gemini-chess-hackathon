@@ -156,6 +156,7 @@ pub struct Searcher<'a> {
     pub thread_id: usize,
     pub lmr_offset: i32,
     pub aspiration_offset: i32,
+    pub bump_tt_age: bool,
     seldepth: u8,
     aborted: bool,
     start: Clock,
@@ -168,14 +169,23 @@ pub struct Searcher<'a> {
 
 impl<'a> Searcher<'a> {
     pub fn new(tt: &'a TranspositionTable, stop: Arc<AtomicBool>) -> Self {
+        Self::new_with_history(tt, stop, HistoryTables::new())
+    }
+
+    pub fn new_with_history(
+        tt: &'a TranspositionTable,
+        stop: Arc<AtomicBool>,
+        hist: HistoryTables,
+    ) -> Self {
         Self {
             tt,
             stop,
-            hist: HistoryTables::new(),
+            hist,
             nodes: 0,
             thread_id: 0,
             lmr_offset: 0,
             aspiration_offset: 0,
+            bump_tt_age: true,
             seldepth: 0,
             aborted: false,
             start: Clock::now(),
@@ -185,6 +195,10 @@ impl<'a> Searcher<'a> {
             stack: [StackEntry::EMPTY; (MAX_PLY as usize) + 8],
             pv_table: [[Move::NONE; 64]; 64],
         }
+    }
+
+    pub fn into_history(self) -> HistoryTables {
+        self.hist
     }
 
     pub fn clear_history(&mut self) {
@@ -236,7 +250,7 @@ impl<'a> Searcher<'a> {
         if self.aborted {
             return true;
         }
-        if (self.nodes & 511) == 0 {
+        if (self.nodes & 255) == 0 {
             if self.stop.load(Ordering::Relaxed) {
                 self.aborted = true;
                 return true;
@@ -921,7 +935,9 @@ impl<'a> Searcher<'a> {
         F: FnMut(&PvLine),
     {
         self.tt.ensure_committed();
-        self.tt.new_search();
+        if self.bump_tt_age {
+            self.tt.new_search();
+        }
         self.nodes = 0;
         self.seldepth = 0;
         self.aborted = false;

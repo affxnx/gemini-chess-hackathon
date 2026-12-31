@@ -1,16 +1,17 @@
-//! Native Skylake UCI executable with Win32 lazy-commit/idle-decommit TT,
-//! `BelowNormal` priority, strict `AutoStopStability=0`, and `< 1 ms` stop responsiveness.
+//! Native Skylake UCI executable with persistent thread-diverse Lazy SMP (`Threads=3` default),
+//! Win32 lazy-commit/idle-decommit TT, `BelowNormal` priority, strict `AutoStopStability=0`,
+//! soft/hard Node-Fraction time management, and `< 1 ms` stop responsiveness.
 
 mod win32_mem;
 
 use engine::meta::{ENGINE_AUTHOR, ENGINE_NAME, ENGINE_VERSION};
 use engine::{
-    attacks, perft, divide, Position, SearchLimits, Searcher, TranspositionTable, STARTPOS_FEN,
+    attacks, divide, perft, Position, SearchLimits, SearchPool, TranspositionTable, STARTPOS_FEN,
 };
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_HASH_MB: usize = 64;
@@ -18,7 +19,7 @@ const DEFAULT_THREADS: usize = 3;
 const DEFAULT_MULTIPV: usize = 1;
 const DEFAULT_IDLE_DECOMMIT_SEC: u64 = 15;
 const DEFAULT_AUTO_STOP_STABILITY: u8 = 0;
-const DEFAULT_MOVE_OVERHEAD_MS: u64 = 10;
+const DEFAULT_MOVE_OVERHEAD_MS: u64 = 50;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -72,12 +73,7 @@ struct SharedState {
     tt_lifecycle: Mutex<()>,
 }
 
-struct ActiveSearch {
-    stop: Arc<AtomicBool>,
-    handle: JoinHandle<()>,
-}
-
-fn compute_time_budget(
+fn compute_time_budgets(
     pos: &Position,
     wtime: Option<u64>,
     btime: Option<u64>,
@@ -85,16 +81,25 @@ fn compute_time_budget(
     binc: Option<u64>,
     movestogo: Option<u64>,
     overhead_ms: u64,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     let (time, inc) = if pos.side == engine::Color::White {
         (wtime?, winc.unwrap_or(0))
     } else {
         (btime?, binc.unwrap_or(0))
     };
-    let usable = time.saturating_sub(overhead_ms).max(1);
+    let usable = time.saturating_sub(overhead_ms);
+    if usable <= 2 {
+        return Some((1, 1));
+    }
     let div = movestogo.unwrap_or(30).max(1);
-    let budget = (usable / div).saturating_add(inc / 2);
-    Some(budget.min(usable.max(1)).max(1))
+    let safe_opt_cap = (usable * 35 / 100).max(1);
+    let safe_max_cap = (usable * 50 / 100).max(safe_opt_cap);
+    let opt = (usable / div)
+        .saturating_add((inc * 3) / 4)
+        .min(safe_opt_cap)
+        .max(1);
+    let max_ms = (opt * 2).min(safe_max_cap).max(opt);
+    Some((opt, max_ms))
 }
 
 fn parse_go_limits(
@@ -168,10 +173,15 @@ fn parse_go_limits(
 
     if !limits.infinite {
         if let Some(mt) = movetime {
+            limits.opt_time_ms = Some(mt);
             limits.max_time_ms = Some(mt);
         } else if wtime.is_some() || btime.is_some() {
-            limits.max_time_ms =
-                compute_time_budget(pos, wtime, btime, winc, binc, movestogo, opts.move_overhead_ms);
+            if let Some((opt, max_ms)) =
+                compute_time_budgets(pos, wtime, btime, winc, binc, movestogo, opts.move_overhead_ms)
+            {
+                limits.opt_time_ms = Some(opt);
+                limits.max_time_ms = Some(max_ms);
+            }
         }
     }
 
@@ -223,20 +233,13 @@ fn handle_position(tokens: &[&str], pos: &mut Position) {
     }
 }
 
-fn stop_active_search(active: &mut Option<ActiveSearch>) {
-    if let Some(s) = active.take() {
-        s.stop.store(true, Ordering::Release);
-        let _ = s.handle.join();
-    }
-}
-
 fn main() {
     let _ = win32_mem::set_below_normal_priority();
     engine::init();
 
     let mut opts = UciOptions::default();
     let mut pos = Position::startpos();
-    let mut active: Option<ActiveSearch> = None;
+    let mut pool = SearchPool::new(opts.threads);
 
     let shared = Arc::new(SharedState {
         tt: Mutex::new(create_tt(opts.hash_mb)),
@@ -247,30 +250,27 @@ fn main() {
         tt_lifecycle: Mutex::new(()),
     });
 
-    // Dedicated writer thread? Direct stdout lock is sufficient and keeps stop -> bestmove latency sub-millisecond.
     let (watchdog_tx, watchdog_rx) = mpsc::channel::<()>();
     let wd_shared = Arc::clone(&shared);
-    let watchdog = thread::spawn(move || {
-        loop {
-            match watchdog_rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            if wd_shared.quit_flag.load(Ordering::Acquire) {
-                break;
-            }
-            let sec = wd_shared.idle_decommit_sec.load(Ordering::Relaxed);
-            if sec == 0 || wd_shared.searching.load(Ordering::Acquire) {
-                continue;
-            }
-            let elapsed_ms = now_ms().saturating_sub(wd_shared.last_activity_ms.load(Ordering::Relaxed));
-            if elapsed_ms >= sec * 1000 {
-                if let Ok(_guard) = wd_shared.tt_lifecycle.try_lock() {
-                    if !wd_shared.searching.load(Ordering::Acquire) {
-                        if let Ok(tt) = wd_shared.tt.lock() {
-                            if tt.is_committed() {
-                                tt.decommit();
-                            }
+    let watchdog = thread::spawn(move || loop {
+        match watchdog_rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if wd_shared.quit_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let sec = wd_shared.idle_decommit_sec.load(Ordering::Relaxed);
+        if sec == 0 || wd_shared.searching.load(Ordering::Acquire) {
+            continue;
+        }
+        let elapsed_ms = now_ms().saturating_sub(wd_shared.last_activity_ms.load(Ordering::Relaxed));
+        if elapsed_ms >= sec * 1000 {
+            if let Ok(_guard) = wd_shared.tt_lifecycle.try_lock() {
+                if !wd_shared.searching.load(Ordering::Acquire) {
+                    if let Ok(tt) = wd_shared.tt.lock() {
+                        if tt.is_committed() {
+                            tt.decommit();
                         }
                     }
                 }
@@ -301,9 +301,15 @@ fn main() {
                 println!("option name Threads type spin default {DEFAULT_THREADS} min 1 max 64");
                 println!("option name MultiPV type spin default {DEFAULT_MULTIPV} min 1 max 256");
                 println!("option name SyzygyPath type string default <empty>");
-                println!("option name IdleDecommitSec type spin default {DEFAULT_IDLE_DECOMMIT_SEC} min 0 max 3600");
-                println!("option name AutoStopStability type spin default {DEFAULT_AUTO_STOP_STABILITY} min 0 max 100");
-                println!("option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max 5000");
+                println!(
+                    "option name IdleDecommitSec type spin default {DEFAULT_IDLE_DECOMMIT_SEC} min 0 max 3600"
+                );
+                println!(
+                    "option name AutoStopStability type spin default {DEFAULT_AUTO_STOP_STABILITY} min 0 max 100"
+                );
+                println!(
+                    "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max 5000"
+                );
                 println!("info string backend {}", attacks::backend_name());
                 println!("uciok");
                 let _ = io::stdout().flush();
@@ -313,7 +319,6 @@ fn main() {
                 let _ = io::stdout().flush();
             }
             "setoption" => {
-                // Syntax: setoption name <NAME> [value <VALUE>]
                 let mut name_parts = Vec::new();
                 let mut val_parts = Vec::new();
                 let mut mode = 0u8;
@@ -333,7 +338,7 @@ fn main() {
                 match name.as_str() {
                     "hash" => {
                         if let Ok(mb) = val.parse::<usize>() {
-                            stop_active_search(&mut active);
+                            pool.stop_search();
                             let clamped = mb.clamp(1, 4096);
                             opts.hash_mb = clamped;
                             let _guard = shared.tt_lifecycle.lock().unwrap();
@@ -343,7 +348,9 @@ fn main() {
                     }
                     "threads" => {
                         if let Ok(t) = val.parse::<usize>() {
-                            opts.threads = t.clamp(1, 64);
+                            let clamped = t.clamp(1, 64);
+                            opts.threads = clamped;
+                            pool.resize(clamped);
                         }
                     }
                     "multipv" => {
@@ -375,7 +382,8 @@ fn main() {
                 }
             }
             "ucinewgame" => {
-                stop_active_search(&mut active);
+                pool.stop_search();
+                pool.clear_histories();
                 let _guard = shared.tt_lifecycle.lock().unwrap();
                 shared.tt.lock().unwrap().clear();
                 shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
@@ -384,7 +392,7 @@ fn main() {
                 handle_position(&tokens[1..], &mut pos);
             }
             "go" => {
-                stop_active_search(&mut active);
+                pool.stop_search();
                 let (limits, perft_depth) = parse_go_limits(&tokens[1..], &pos, &opts);
                 if let Some(d) = perft_depth {
                     let start = Instant::now();
@@ -406,41 +414,39 @@ fn main() {
                     continue;
                 }
 
-                let stop = Arc::new(AtomicBool::new(false));
-                let stop_worker = Arc::clone(&stop);
-                let shared_worker = Arc::clone(&shared);
-                let mut pos_worker = pos.clone();
+                let tt_arc = {
+                    let _guard = shared.tt_lifecycle.lock().unwrap();
+                    shared.searching.store(true, Ordering::Release);
+                    let tt = Arc::clone(&shared.tt.lock().unwrap());
+                    let _ = tt.ensure_committed();
+                    tt
+                };
 
-                let handle = thread::spawn(move || {
-                    let tt_arc = {
-                        let _guard = shared_worker.tt_lifecycle.lock().unwrap();
-                        shared_worker.searching.store(true, Ordering::Release);
-                        let tt = Arc::clone(&shared_worker.tt.lock().unwrap());
-                        let _ = tt.ensure_committed();
-                        tt
-                    };
-
-                    let mut searcher = Searcher::new(&tt_arc, stop_worker);
-                    let res = searcher.search(&mut pos_worker, &limits, |pv_line| {
-                        let mut out = io::stdout().lock();
-                        let _ = writeln!(out, "{}", pv_line.format_uci());
-                        let _ = out.flush();
-                    });
-
+                let sh_done = Arc::clone(&shared);
+                let on_info = Arc::new(|pv_line: &engine::PvLine| {
+                    let mut out = io::stdout().lock();
+                    let _ = writeln!(out, "{}", pv_line.format_uci());
+                    let _ = out.flush();
+                });
+                let on_done = Arc::new(move |winner: &engine::SearchResult, emit_winner_info: bool| {
                     {
                         let mut out = io::stdout().lock();
-                        let _ = writeln!(out, "bestmove {}", res.best_move.to_uci());
+                        if emit_winner_info {
+                            for line in &winner.lines {
+                                let _ = writeln!(out, "{}", line.format_uci());
+                            }
+                        }
+                        let _ = writeln!(out, "bestmove {}", winner.best_move.to_uci());
                         let _ = out.flush();
                     }
-
-                    shared_worker.last_activity_ms.store(now_ms(), Ordering::Relaxed);
-                    shared_worker.searching.store(false, Ordering::Release);
+                    sh_done.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+                    sh_done.searching.store(false, Ordering::Release);
                 });
 
-                active = Some(ActiveSearch { stop, handle });
+                pool.start_search(pos.clone(), limits, tt_arc, on_info, on_done);
             }
             "stop" => {
-                stop_active_search(&mut active);
+                pool.stop_search();
             }
             "d" => {
                 print!("{}", pos.debug_diagram());
@@ -462,11 +468,17 @@ fn main() {
                 } else {
                     0.0
                 };
-                println!("info string bench backend={} nodes={} time_ms={:.2} mnps={:.2}", attacks::backend_name(), total, secs * 1000.0, mnps);
+                println!(
+                    "info string bench backend={} nodes={} time_ms={:.2} mnps={:.2}",
+                    attacks::backend_name(),
+                    total,
+                    secs * 1000.0,
+                    mnps
+                );
                 let _ = io::stdout().flush();
             }
             "quit" => {
-                stop_active_search(&mut active);
+                pool.stop_search();
                 shared.quit_flag.store(true, Ordering::Release);
                 break;
             }
@@ -474,7 +486,7 @@ fn main() {
         }
     }
 
-    stop_active_search(&mut active);
+    pool.stop_search();
     shared.quit_flag.store(true, Ordering::Release);
     let _ = watchdog_tx.send(());
     let _ = watchdog.join();

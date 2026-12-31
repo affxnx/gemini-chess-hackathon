@@ -165,9 +165,15 @@ mod imp {
 
         fn clear(&self) {
             if self.committed.load(Ordering::Acquire) {
-                // Decommit + recommit is instantaneous for large tables and keeps unused pages out of RAM.
-                self.decommit();
-                let _ = self.ensure_committed();
+                if self.bytes <= 64 * 1024 * 1024 {
+                    // Fast in-place zeroing for <=64 MiB avoids kernel page-fault storms on ucinewgame.
+                    unsafe {
+                        core::ptr::write_bytes(self.ptr as *mut u8, 0, self.bytes);
+                    }
+                } else {
+                    self.decommit();
+                    let _ = self.ensure_committed();
+                }
             }
         }
     }
