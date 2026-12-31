@@ -1,5 +1,5 @@
-//! Minimal clean bootstrap evaluation (Phase 1 only).
-//! Replaced in Phase 3 by AVX2 / WASM SIMD128 Dual-Net SCReLU Pairwise NNUE.
+//! Minimal clean bootstrap evaluation (Phase 1–2 only; replaced by Dual-Net NNUE in Phase 3).
+//! Adds only a tiny phase-interpolated endgame king centralization table to avoid untuned HCE bloat.
 
 use crate::board::Position;
 use crate::types::{pop_lsb, Color, PieceType};
@@ -62,7 +62,7 @@ const QUEEN_PST: [i32; 64] = [
    -20,-10,-10, -5, -5,-10,-10,-20,
 ];
 
-const KING_PST: [i32; 64] = [
+const KING_MG_PST: [i32; 64] = [
     20, 30, 10,  0,  0, 10, 30, 20,
     20, 20,  0,  0,  0,  0, 20, 20,
    -10,-20,-20,-20,-20,-20,-20,-10,
@@ -73,6 +73,17 @@ const KING_PST: [i32; 64] = [
    -30,-40,-40,-50,-50,-40,-40,-30,
 ];
 
+const KING_EG_PST: [i32; 64] = [
+   -50,-30,-30,-30,-30,-30,-30,-50,
+   -30,-30,  0,  0,  0,  0,-30,-30,
+   -30,-10, 20, 30, 30, 20,-10,-30,
+   -30,-10, 30, 40, 40, 30,-10,-30,
+   -30,-10, 30, 40, 40, 30,-10,-30,
+   -30,-10, 20, 30, 30, 20,-10,-30,
+   -30,-20,-10,  0,  0,-10,-20,-30,
+   -50,-40,-30,-20,-20,-30,-40,-50,
+];
+
 #[inline(always)]
 fn pst_score(pt: PieceType, sq_idx: usize) -> i32 {
     match pt {
@@ -81,27 +92,47 @@ fn pst_score(pt: PieceType, sq_idx: usize) -> i32 {
         PieceType::Bishop => BISHOP_PST[sq_idx],
         PieceType::Rook => ROOK_PST[sq_idx],
         PieceType::Queen => QUEEN_PST[sq_idx],
-        PieceType::King => KING_PST[sq_idx],
-        PieceType::None => 0,
+        PieceType::King | PieceType::None => 0,
     }
 }
 
 /// Fast side-to-move relative bootstrap evaluation in centipawns.
 pub fn evaluate(pos: &Position) -> i32 {
     let mut score = 0i32;
-    for pt in PieceType::ALL {
+    let mut phase = 0i32;
+    const PHASE_WEIGHT: [i32; 6] = [0, 1, 1, 2, 4, 0];
+
+    for pt in [
+        PieceType::Pawn,
+        PieceType::Knight,
+        PieceType::Bishop,
+        PieceType::Rook,
+        PieceType::Queen,
+    ] {
         let val = PIECE_VALUES[pt.index()];
+        let pw = PHASE_WEIGHT[pt.index()];
         let mut w = pos.pieces(Color::White, pt);
         while w != 0 {
             let sq = pop_lsb(&mut w);
             score += val + pst_score(pt, sq.index());
+            phase += pw;
         }
         let mut b = pos.pieces(Color::Black, pt);
         while b != 0 {
             let sq = pop_lsb(&mut b);
             score -= val + pst_score(pt, sq.flip_rank().index());
+            phase += pw;
         }
     }
+
+    let mg_phase = phase.min(24);
+    let eg_phase = 24 - mg_phase;
+    let wk = pos.king_square(Color::White).index();
+    let bk = pos.king_square(Color::Black).flip_rank().index();
+    let k_mg = KING_MG_PST[wk] - KING_MG_PST[bk];
+    let k_eg = KING_EG_PST[wk] - KING_EG_PST[bk];
+    score += (k_mg * mg_phase + k_eg * eg_phase) / 24;
+
     if pos.side == Color::White {
         score + 10
     } else {

@@ -7,6 +7,7 @@ use crate::attacks::{
 use crate::movegen::{generate_legal, MoveList};
 use crate::types::{
     more_than_one, pop_lsb, popcnt, CastlingRights, Color, Move, Piece, PieceType, Square,
+    NOT_FILE_A, NOT_FILE_H, RANK_2, RANK_7,
 };
 use crate::zobrist::{CASTLING_KEYS, EP_FILE_KEYS, PIECE_KEYS, SIDE_KEY};
 
@@ -20,6 +21,7 @@ pub struct UndoState {
     halfmove_clock: u16,
     hash: u64,
     pawn_key: u64,
+    non_pawn_key: [u64; 2],
     checkers: u64,
     pinned: u64,
 }
@@ -36,6 +38,7 @@ pub struct Position {
     pub fullmove_number: u16,
     pub hash: u64,
     pub pawn_key: u64,
+    pub non_pawn_key: [u64; 2],
     pub checkers: u64,
     pub pinned: u64,
     pub history: Vec<UndoState>,
@@ -60,6 +63,7 @@ impl Position {
             fullmove_number: 1,
             hash: 0,
             pawn_key: 0,
+            non_pawn_key: [0; 2],
             checkers: 0,
             pinned: 0,
             history: Vec::with_capacity(1024),
@@ -107,6 +111,8 @@ impl Position {
         self.hash ^= PIECE_KEYS[piece.index()][sq.index()];
         if piece.piece_type() == PieceType::Pawn {
             self.pawn_key ^= PIECE_KEYS[piece.index()][sq.index()];
+        } else {
+            self.non_pawn_key[piece.color().index()] ^= PIECE_KEYS[piece.index()][sq.index()];
         }
     }
 
@@ -121,6 +127,8 @@ impl Position {
         self.hash ^= PIECE_KEYS[piece.index()][sq.index()];
         if piece.piece_type() == PieceType::Pawn {
             self.pawn_key ^= PIECE_KEYS[piece.index()][sq.index()];
+        } else {
+            self.non_pawn_key[piece.color().index()] ^= PIECE_KEYS[piece.index()][sq.index()];
         }
         piece
     }
@@ -136,10 +144,354 @@ impl Position {
         self.mailbox[from.index()] = Piece::NONE;
         self.mailbox[to.index()] = piece;
         let idx = piece.index();
-        self.hash ^= PIECE_KEYS[idx][from.index()] ^ PIECE_KEYS[idx][to.index()];
+        let delta = PIECE_KEYS[idx][from.index()] ^ PIECE_KEYS[idx][to.index()];
+        self.hash ^= delta;
         if piece.piece_type() == PieceType::Pawn {
-            self.pawn_key ^= PIECE_KEYS[idx][from.index()] ^ PIECE_KEYS[idx][to.index()];
+            self.pawn_key ^= delta;
+        } else {
+            self.non_pawn_key[piece.color().index()] ^= delta;
         }
+    }
+
+    #[inline(always)]
+    pub fn has_non_pawn_material(&self, color: Color) -> bool {
+        let non_pawn_bb = self.piece_bb[PieceType::Knight.index()]
+            | self.piece_bb[PieceType::Bishop.index()]
+            | self.piece_bb[PieceType::Rook.index()]
+            | self.piece_bb[PieceType::Queen.index()];
+        (non_pawn_bb & self.color_bb[color.index()]) != 0
+    }
+
+    /// Bitboard of all squares attacked by `by` (used by Threat-Aware History).
+    #[inline]
+    pub fn enemy_attack_map(&self, by: Color) -> u64 {
+        let occ = self.occupancy();
+        let pawns = self.pieces(by, PieceType::Pawn);
+        let mut atk = if by == Color::White {
+            ((pawns & NOT_FILE_A) << 7) | ((pawns & NOT_FILE_H) << 9)
+        } else {
+            ((pawns & NOT_FILE_A) >> 9) | ((pawns & NOT_FILE_H) >> 7)
+        };
+        let mut bb = self.pieces(by, PieceType::Knight);
+        while bb != 0 {
+            atk |= knight_attacks(pop_lsb(&mut bb));
+        }
+        let mut diag = self.pieces(by, PieceType::Bishop) | self.pieces(by, PieceType::Queen);
+        while diag != 0 {
+            atk |= bishop_attacks(pop_lsb(&mut diag), occ);
+        }
+        let mut ortho = self.pieces(by, PieceType::Rook) | self.pieces(by, PieceType::Queen);
+        while ortho != 0 {
+            atk |= rook_attacks(pop_lsb(&mut ortho), occ);
+        }
+        atk |= king_attacks(self.king_square(by));
+        atk
+    }
+
+    /// Exact legality validator for TT / killer / countermove before calling `make_move`.
+    pub fn is_legal_move(&self, mv: Move) -> bool {
+        if mv.is_none() {
+            return false;
+        }
+        let from = mv.from();
+        let to = mv.to();
+        if from == to {
+            return false;
+        }
+        let us = self.side;
+        let them = us.flip();
+        let moving = self.mailbox[from.index()];
+        if moving.is_none() || moving.color() != us {
+            return false;
+        }
+        let pt = moving.piece_type();
+        let target = self.mailbox[to.index()];
+        if target.is_some() && target.color() == us {
+            return false;
+        }
+        let flags = mv.flags();
+        let occ = self.occupancy();
+        let ksq = self.king_square(us);
+
+        if flags == Move::FLAG_KING_CASTLE || flags == Move::FLAG_QUEEN_CASTLE {
+            if pt != PieceType::King || self.in_check() {
+                return false;
+            }
+            return match (us, flags) {
+                (Color::White, Move::FLAG_KING_CASTLE) => {
+                    from == Square::E1
+                        && to == Square(6)
+                        && self.castling.has(CastlingRights::WK)
+                        && (occ & 0x60) == 0
+                        && !self.is_square_attacked(Square(5), them, occ)
+                        && !self.is_square_attacked(Square(6), them, occ)
+                }
+                (Color::White, Move::FLAG_QUEEN_CASTLE) => {
+                    from == Square::E1
+                        && to == Square(2)
+                        && self.castling.has(CastlingRights::WQ)
+                        && (occ & 0x0E) == 0
+                        && !self.is_square_attacked(Square(3), them, occ)
+                        && !self.is_square_attacked(Square(2), them, occ)
+                }
+                (Color::Black, Move::FLAG_KING_CASTLE) => {
+                    from == Square::E8
+                        && to == Square(62)
+                        && self.castling.has(CastlingRights::BK)
+                        && (occ & (0x60u64 << 56)) == 0
+                        && !self.is_square_attacked(Square(61), them, occ)
+                        && !self.is_square_attacked(Square(62), them, occ)
+                }
+                (Color::Black, Move::FLAG_QUEEN_CASTLE) => {
+                    from == Square::E8
+                        && to == Square(58)
+                        && self.castling.has(CastlingRights::BQ)
+                        && (occ & (0x0Eu64 << 56)) == 0
+                        && !self.is_square_attacked(Square(59), them, occ)
+                        && !self.is_square_attacked(Square(58), them, occ)
+                }
+                _ => false,
+            };
+        }
+
+        if flags == Move::FLAG_EN_PASSANT {
+            if pt != PieceType::Pawn || self.ep_sq != Some(to) || target.is_some() {
+                return false;
+            }
+            if (pawn_attacks(us, from) & to.bit()) == 0 {
+                return false;
+            }
+            let cap_sq = if us == Color::White {
+                Square(to.0 - 8)
+            } else {
+                Square(to.0 + 8)
+            };
+            if self.mailbox[cap_sq.index()] != Piece::new(them, PieceType::Pawn) {
+                return false;
+            }
+            if self.checkers != 0 {
+                if more_than_one(self.checkers) {
+                    return false;
+                }
+                let csq = Square(self.checkers.trailing_zeros() as u8);
+                if csq != cap_sq && (between(ksq, csq) & to.bit()) == 0 {
+                    return false;
+                }
+            }
+            let ep_occ = (occ ^ from.bit() ^ cap_sq.bit()) | to.bit();
+            let them_bb = self.color_bb[them.index()];
+            let ortho = (self.piece_bb[PieceType::Rook.index()]
+                | self.piece_bb[PieceType::Queen.index()])
+                & them_bb;
+            if (rook_attacks(ksq, ep_occ) & ortho) != 0 {
+                return false;
+            }
+            let diag = (self.piece_bb[PieceType::Bishop.index()]
+                | self.piece_bb[PieceType::Queen.index()])
+                & them_bb;
+            return (bishop_attacks(ksq, ep_occ) & diag) == 0;
+        }
+
+        if mv.is_capture() != target.is_some() {
+            return false;
+        }
+
+        if pt == PieceType::King {
+            if flags != Move::FLAG_QUIET && flags != Move::FLAG_CAPTURE {
+                return false;
+            }
+            return (king_attacks(from) & to.bit()) != 0
+                && !self.is_square_attacked(to, them, occ ^ from.bit());
+        }
+
+        if more_than_one(self.checkers) {
+            return false;
+        }
+        if self.checkers != 0 {
+            let csq = Square(self.checkers.trailing_zeros() as u8);
+            if ((between(ksq, csq) | csq.bit()) & to.bit()) == 0 {
+                return false;
+            }
+        }
+        if (self.pinned & from.bit()) != 0 && (crate::attacks::line(ksq, from) & to.bit()) == 0 {
+            return false;
+        }
+
+        match pt {
+            PieceType::Pawn => {
+                let promo_rank = if us == Color::White { RANK_7 } else { RANK_2 };
+                let on_promo = (from.bit() & promo_rank) != 0;
+                if mv.is_promotion() != on_promo {
+                    return false;
+                }
+                if flags == Move::FLAG_DOUBLE_PUSH {
+                    if target.is_some() {
+                        return false;
+                    }
+                    let (start_rank, step): (u64, i8) = if us == Color::White {
+                        (RANK_2, 8)
+                    } else {
+                        (RANK_7, -8)
+                    };
+                    if (from.bit() & start_rank) == 0 {
+                        return false;
+                    }
+                    let mid = (from.0 as i8 + step) as u8;
+                    let end = (from.0 as i8 + step * 2) as u8;
+                    to.0 == end && self.mailbox[mid as usize].is_none()
+                } else if mv.is_capture() {
+                    if flags != Move::FLAG_CAPTURE && !mv.is_promotion() {
+                        return false;
+                    }
+                    (pawn_attacks(us, from) & to.bit()) != 0
+                } else {
+                    if flags != Move::FLAG_QUIET && !mv.is_promotion() {
+                        return false;
+                    }
+                    let expected = if us == Color::White {
+                        from.0 + 8
+                    } else {
+                        from.0.wrapping_sub(8)
+                    };
+                    to.0 == expected && target.is_none()
+                }
+            }
+            PieceType::Knight => {
+                (flags == Move::FLAG_QUIET || flags == Move::FLAG_CAPTURE)
+                    && (knight_attacks(from) & to.bit()) != 0
+            }
+            PieceType::Bishop => {
+                (flags == Move::FLAG_QUIET || flags == Move::FLAG_CAPTURE)
+                    && (bishop_attacks(from, occ) & to.bit()) != 0
+            }
+            PieceType::Rook => {
+                (flags == Move::FLAG_QUIET || flags == Move::FLAG_CAPTURE)
+                    && (rook_attacks(from, occ) & to.bit()) != 0
+            }
+            PieceType::Queen => {
+                (flags == Move::FLAG_QUIET || flags == Move::FLAG_CAPTURE)
+                    && ((bishop_attacks(from, occ) | rook_attacks(from, occ)) & to.bit()) != 0
+            }
+            PieceType::King | PieceType::None => false,
+        }
+    }
+
+    /// Bitboard Static Exchange Evaluation: returns `true` iff material gain of `mv` >= `threshold`.
+    pub fn see_ge(&self, mv: Move, threshold: i32) -> bool {
+        if mv.is_castling() {
+            return threshold <= 0;
+        }
+        const SEE_VAL: [i32; 7] = [100, 320, 335, 500, 950, 20000, 0];
+
+        let from = mv.from();
+        let to = mv.to();
+        let is_ep = mv.is_en_passant();
+        let promo = mv.promotion_piece();
+
+        let captured_pt = if is_ep {
+            PieceType::Pawn
+        } else {
+            self.mailbox[to.index()].piece_type()
+        };
+        let moving_pt = self.mailbox[from.index()].piece_type();
+        if moving_pt == PieceType::None {
+            return false;
+        }
+
+        let mut swap = SEE_VAL[captured_pt.index()] - threshold;
+        if let Some(p) = promo {
+            swap += SEE_VAL[p.index()] - SEE_VAL[PieceType::Pawn.index()];
+        }
+        if swap < 0 {
+            return false;
+        }
+
+        let next_victim = promo.unwrap_or(moving_pt);
+        swap = SEE_VAL[next_victim.index()] - swap;
+        if swap <= 0 {
+            return true;
+        }
+
+        let mut occ = self.occupancy() ^ from.bit() ^ to.bit();
+        if is_ep {
+            let cap_sq = if self.side == Color::White {
+                Square(to.0 - 8)
+            } else {
+                Square(to.0 + 8)
+            };
+            occ ^= cap_sq.bit();
+        }
+
+        let diag_sliders =
+            self.piece_bb[PieceType::Bishop.index()] | self.piece_bb[PieceType::Queen.index()];
+        let ortho_sliders =
+            self.piece_bb[PieceType::Rook.index()] | self.piece_bb[PieceType::Queen.index()];
+        let mut attackers = self.attackers_to(to, occ);
+        let mut stm = self.side.flip();
+        let mut res = 1;
+
+        loop {
+            let stm_attackers = attackers & self.color_bb[stm.index()] & occ;
+            if stm_attackers == 0 {
+                break;
+            }
+            let mut lva_bb = stm_attackers & self.piece_bb[PieceType::Pawn.index()];
+            let lva_pt = if lva_bb != 0 {
+                PieceType::Pawn
+            } else if {
+                lva_bb = stm_attackers & self.piece_bb[PieceType::Knight.index()];
+                lva_bb != 0
+            } {
+                PieceType::Knight
+            } else if {
+                lva_bb = stm_attackers & self.piece_bb[PieceType::Bishop.index()];
+                lva_bb != 0
+            } {
+                PieceType::Bishop
+            } else if {
+                lva_bb = stm_attackers & self.piece_bb[PieceType::Rook.index()];
+                lva_bb != 0
+            } {
+                PieceType::Rook
+            } else if {
+                lva_bb = stm_attackers & self.piece_bb[PieceType::Queen.index()];
+                lva_bb != 0
+            } {
+                PieceType::Queen
+            } else {
+                lva_bb = stm_attackers & self.piece_bb[PieceType::King.index()];
+                PieceType::King
+            };
+
+            let sq_bit = lva_bb & lva_bb.wrapping_neg();
+            occ ^= sq_bit;
+
+            if lva_pt == PieceType::Pawn
+                || lva_pt == PieceType::Bishop
+                || lva_pt == PieceType::Queen
+            {
+                attackers |= bishop_attacks(to, occ) & diag_sliders;
+            }
+            if lva_pt == PieceType::Rook || lva_pt == PieceType::Queen {
+                attackers |= rook_attacks(to, occ) & ortho_sliders;
+            }
+            attackers &= occ;
+
+            res ^= 1;
+            let piece_val = SEE_VAL[lva_pt.index()];
+            if lva_pt == PieceType::King {
+                if (attackers & self.color_bb[stm.flip().index()]) != 0 {
+                    res ^= 1;
+                }
+                break;
+            }
+            swap = piece_val - swap;
+            if swap < res {
+                break;
+            }
+            stm = stm.flip();
+        }
+        res != 0
     }
 
     /// Raw set of pieces of `by` attacking `sq` under occupancy `occ`.
@@ -272,6 +624,17 @@ impl Position {
         h
     }
 
+    pub fn compute_non_pawn_keys(&self) -> [u64; 2] {
+        let mut keys = [0u64; 2];
+        for sq in 0..64 {
+            let p = self.mailbox[sq];
+            if p.is_some() && p.piece_type() != PieceType::Pawn {
+                keys[p.color().index()] ^= PIECE_KEYS[p.index()][sq];
+            }
+        }
+        keys
+    }
+
     pub fn from_fen(fen: &str) -> Result<Self, String> {
         let mut pos = Position::empty();
         let parts: Vec<&str> = fen.split_whitespace().collect();
@@ -358,6 +721,7 @@ impl Position {
 
         pos.hash = pos.compute_hash();
         pos.pawn_key = pos.compute_pawn_key();
+        pos.non_pawn_key = pos.compute_non_pawn_keys();
         pos.update_check_and_pins();
         Ok(pos)
     }
@@ -439,6 +803,7 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             hash: self.hash,
             pawn_key: self.pawn_key,
+            non_pawn_key: self.non_pawn_key,
             checkers: self.checkers,
             pinned: self.pinned,
         });
@@ -575,6 +940,7 @@ impl Position {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.pawn_key = undo.pawn_key;
+        self.non_pawn_key = undo.non_pawn_key;
         self.checkers = undo.checkers;
         self.pinned = undo.pinned;
     }
@@ -588,6 +954,7 @@ impl Position {
             halfmove_clock: self.halfmove_clock,
             hash: self.hash,
             pawn_key: self.pawn_key,
+            non_pawn_key: self.non_pawn_key,
             checkers: self.checkers,
             pinned: self.pinned,
         });
@@ -609,6 +976,7 @@ impl Position {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.pawn_key = undo.pawn_key;
+        self.non_pawn_key = undo.non_pawn_key;
         self.checkers = undo.checkers;
         self.pinned = undo.pinned;
     }
@@ -723,6 +1091,9 @@ impl Position {
         }
         if self.pawn_key != self.compute_pawn_key() {
             return Err("pawn_key mismatch".to_string());
+        }
+        if self.non_pawn_key != self.compute_non_pawn_keys() {
+            return Err("non_pawn_key mismatch".to_string());
         }
         let mut clone = self.clone();
         clone.update_check_and_pins();

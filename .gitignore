@@ -37,6 +37,7 @@ out/
 
 # Benchmarks & temporary files
 bench_logs/
+/config.json
 *.log
 *.tmp
 .DS_Store

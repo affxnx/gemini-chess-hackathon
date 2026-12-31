@@ -3,16 +3,21 @@
 pub mod attacks;
 pub mod board;
 pub mod eval;
+pub mod history;
 pub mod meta;
 pub mod movegen;
+pub mod movepicker;
 pub mod search;
+pub mod time_mgmt;
 pub mod tt;
 pub mod types;
 pub mod zobrist;
 
 pub use board::{Position, STARTPOS_FEN};
+pub use history::HistoryTables;
 pub use movegen::{divide, generate_legal, generate_noisy, perft, perft_verify_invariants, MoveList};
 pub use search::{PvLine, SearchLimits, SearchResult, Searcher};
+pub use time_mgmt::{Clock, TimeManager};
 pub use tt::{
     buckets_for_mb, score_from_tt, score_to_tt, HeapTTStorage, TTBound, TTBucket, TTProbe,
     TTStorage, TranspositionTable, MAX_PLY, SCORE_INF, SCORE_MATE, SCORE_MATE_THRESHOLD,
@@ -237,5 +242,86 @@ mod tests {
         assert_eq!(res.best_move.to_uci(), "e1e8");
         assert!(res.score >= SCORE_MATE_THRESHOLD);
         assert!(!infos.is_empty());
+    }
+
+    #[test]
+    fn is_legal_move_exact_parity_and_fuzz() {
+        init();
+        let fens = [STARTPOS_FEN, KIWIPETE, POS3, POS4, POS5];
+        for fen in fens {
+            let pos = Position::from_fen(fen).unwrap();
+            let mut list = MoveList::new();
+            generate_legal(&pos, &mut list);
+            let mut legal_set = std::collections::HashSet::new();
+            for &mv in list.as_slice() {
+                assert!(pos.is_legal_move(mv), "false negative for {mv} in {fen}");
+                legal_set.insert(mv.0);
+            }
+            // Deterministic fuzz covering 4096 random u16 encodings + all flag variants.
+            let mut seed = 0x1234_5678_9ABC_DEF0u64 ^ pos.hash;
+            for _ in 0..4096 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let raw = (seed >> 48) as u16;
+                let mv = Move(raw);
+                assert_eq!(
+                    pos.is_legal_move(mv),
+                    legal_set.contains(&raw),
+                    "is_legal_move mismatch on raw={raw:#x} ({mv}) in {fen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn see_ge_classic_tactical_cases() {
+        init();
+        // PxQ undefended -> winning (+950)
+        let p1 = Position::from_fen("7k/8/8/3q4/4P3/8/8/7K w - - 0 1").unwrap();
+        let m1 = p1.parse_uci_move("e4d5").unwrap();
+        assert!(p1.see_ge(m1, 900));
+        assert!(!p1.see_ge(m1, 1000));
+
+        // QxP defended by P -> losing (-850)
+        let p2 = Position::from_fen("7k/4p3/3p4/8/8/3Q4/8/7K w - - 0 1").unwrap();
+        let m2 = p2.parse_uci_move("d3d6").unwrap();
+        assert!(!p2.see_ge(m2, 0));
+        assert!(!p2.see_ge(m2, -800));
+        assert!(p2.see_ge(m2, -900));
+
+        // X-ray rook battery: White Rd1 + Rd2 vs Black Rd6 + Rd8 -> Rd2xd6 Rd8xd6 Rd1xd6 (+500)
+        let p3 = Position::from_fen("3r3k/8/3r4/8/8/8/3R4/3R3K w - - 0 1").unwrap();
+        let m3 = p3.parse_uci_move("d2d6").unwrap();
+        assert!(p3.see_ge(m3, 500));
+        assert!(!p3.see_ge(m3, 501));
+
+        // En passant capture winning a pawn (undefended)
+        let p4 = Position::from_fen("7k/8/8/3pP3/8/8/8/7K w - d6 0 1").unwrap();
+        let m4 = p4.parse_uci_move("e5d6").unwrap();
+        assert!(p4.see_ge(m4, 100));
+        assert!(!p4.see_ge(m4, 101));
+
+        // King cannot recapture if square is defended by White rook
+        let p5 = Position::from_fen("3k4/3p4/8/8/8/8/3R4/3RK3 w - - 0 1").unwrap();
+        let m5 = p5.parse_uci_move("d2d7").unwrap();
+        assert!(p5.see_ge(m5, 100));
+    }
+
+    #[test]
+    fn corr_hist_residual_converges_without_overshoot() {
+        init();
+        let pos = Position::startpos();
+        let mut hist = HistoryTables::new();
+        let raw_eval = 0;
+        let target = 80;
+        let prev = Some((PieceType::Pawn, Square::parse("e5").unwrap()));
+        for _ in 0..40 {
+            let corrected = hist.correct_eval(&pos, raw_eval, prev);
+            hist.update_corr_residual(&pos, prev, target, corrected, 8);
+        }
+        let final_eval = hist.correct_eval(&pos, raw_eval, prev);
+        assert!(
+            (final_eval - target).abs() <= 5,
+            "residual corrhist did not converge: final={final_eval}, target={target}"
+        );
     }
 }
