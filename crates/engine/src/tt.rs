@@ -8,6 +8,8 @@ pub const SCORE_INF: i32 = 32000;
 pub const SCORE_MATE: i32 = 31000;
 pub const MAX_PLY: i32 = 256;
 pub const SCORE_MATE_THRESHOLD: i32 = SCORE_MATE - MAX_PLY;
+pub const SCORE_TB_WIN: i32 = SCORE_MATE - 1000;
+pub const SCORE_TB_THRESHOLD: i32 = SCORE_TB_WIN - MAX_PLY;
 pub const SCORE_NONE: i32 = -32001;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -194,12 +196,12 @@ impl TTStorage for HeapTTStorage {
     }
 }
 
-/// Normalize mate scores to be ply-independent inside the TT.
+/// Normalize mate and TB win/loss scores to be ply-independent inside the TT.
 #[inline(always)]
 pub fn score_to_tt(score: i32, ply: i32) -> i16 {
-    if score >= SCORE_MATE_THRESHOLD {
+    if score >= SCORE_TB_THRESHOLD {
         (score + ply) as i16
-    } else if score <= -SCORE_MATE_THRESHOLD {
+    } else if score <= -SCORE_TB_THRESHOLD {
         (score - ply) as i16
     } else {
         score as i16
@@ -209,9 +211,9 @@ pub fn score_to_tt(score: i32, ply: i32) -> i16 {
 #[inline(always)]
 pub fn score_from_tt(score: i16, ply: i32) -> i32 {
     let s = score as i32;
-    if s >= SCORE_MATE_THRESHOLD {
+    if s >= SCORE_TB_THRESHOLD {
         s - ply
-    } else if s <= -SCORE_MATE_THRESHOLD {
+    } else if s <= -SCORE_TB_THRESHOLD {
         s + ply
     } else {
         s
@@ -374,7 +376,11 @@ impl TranspositionTable {
                     let packed = TTEntry::pack(
                         keep_move,
                         score_to_tt(score, ply),
-                        static_eval.clamp(-32000, 32000) as i16,
+                        if static_eval == SCORE_NONE {
+                            SCORE_NONE as i16
+                        } else {
+                            static_eval.clamp(-32000, 32000) as i16
+                        },
                         depth,
                         bound,
                         tt_pv || (old_pv && depth + 2 >= old_depth),
@@ -412,7 +418,11 @@ impl TranspositionTable {
         let packed = TTEntry::pack(
             best_move,
             score_to_tt(score, ply),
-            static_eval.clamp(-32000, 32000) as i16,
+            if static_eval == SCORE_NONE {
+                SCORE_NONE as i16
+            } else {
+                static_eval.clamp(-32000, 32000) as i16
+            },
             depth,
             bound,
             tt_pv,

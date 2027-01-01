@@ -40,5 +40,7 @@ bench_logs/
 /config.json
 *.log
 *.tmp
+__pycache__/
+*.pyc
 .DS_Store
 Thumbs.db

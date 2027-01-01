@@ -1,14 +1,19 @@
 //! Native Skylake UCI executable with persistent thread-diverse Lazy SMP (`Threads=3` default),
+//! zero-copy `MapViewOfFile` Dual-Net NNUE (`EvalFile`, `FastEvalFile`, `DualNetThreshold`),
 //! Win32 lazy-commit/idle-decommit TT, `BelowNormal` priority, strict `AutoStopStability=0`,
-//! soft/hard Node-Fraction time management, and `< 1 ms` stop responsiveness.
+//! soft/hard Node-Fraction time management, `< 1 ms` stop responsiveness, and `datagen` CLI.
 
 mod win32_mem;
 
+use engine::datagen::{run_datagen, DatagenConfig};
 use engine::meta::{ENGINE_AUTHOR, ENGINE_NAME, ENGINE_VERSION};
+use engine::nnue::simd_backend_name;
 use engine::{
-    attacks, divide, perft, Position, SearchLimits, SearchPool, TranspositionTable, STARTPOS_FEN,
+    attacks, divide, perft, BigNet, FastNet, NnueBundle, Position, SearchLimits, SearchPool,
+    SyzygyTb, TranspositionTable, STARTPOS_FEN,
 };
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -20,6 +25,7 @@ const DEFAULT_MULTIPV: usize = 1;
 const DEFAULT_IDLE_DECOMMIT_SEC: u64 = 15;
 const DEFAULT_AUTO_STOP_STABILITY: u8 = 0;
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 50;
+const DEFAULT_DUAL_NET_THRESHOLD: i32 = 0;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -39,12 +45,70 @@ fn create_tt(mb: usize) -> Arc<TranspositionTable> {
     Arc::new(TranspositionTable::with_mb(mb))
 }
 
+fn load_big_net(path: &Path) -> Result<Arc<BigNet>, String> {
+    #[cfg(windows)]
+    {
+        let mapped = win32_mem::MappedFile::open(path)?;
+        return BigNet::from_storage(Box::new(mapped)).map(Arc::new);
+    }
+    #[cfg(not(windows))]
+    {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        BigNet::from_bytes(bytes).map(Arc::new)
+    }
+}
+
+fn load_fast_net(path: &Path) -> Result<Arc<FastNet>, String> {
+    #[cfg(windows)]
+    {
+        let mapped = win32_mem::MappedFile::open(path)?;
+        return FastNet::from_storage(Box::new(mapped)).map(Arc::new);
+    }
+    #[cfg(not(windows))]
+    {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        FastNet::from_bytes(bytes).map(Arc::new)
+    }
+}
+
+fn exe_sibling(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let p = exe.parent()?.join(name);
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn try_autoload_nnue() -> (NnueBundle, String, String) {
+    let mut bundle = NnueBundle::none();
+    let mut big_path_str = String::new();
+    let mut fast_path_str = String::new();
+    if let Some(p) = exe_sibling("nnue_big.bin") {
+        if let Ok(net) = load_big_net(&p) {
+            big_path_str = p.display().to_string();
+            bundle.big = Some(net);
+        }
+    }
+    if let Some(p) = exe_sibling("nnue_fast.bin") {
+        if let Ok(net) = load_fast_net(&p) {
+            fast_path_str = p.display().to_string();
+            bundle.fast = Some(net);
+        }
+    }
+    (bundle, big_path_str, fast_path_str)
+}
+
 #[derive(Clone)]
 struct UciOptions {
     hash_mb: usize,
     threads: usize,
     multipv: usize,
     syzygy_path: String,
+    eval_file: String,
+    fast_eval_file: String,
+    dual_net_threshold: i32,
     idle_decommit_sec: u64,
     auto_stop_stability: u8,
     move_overhead_ms: u64,
@@ -57,6 +121,9 @@ impl Default for UciOptions {
             threads: DEFAULT_THREADS,
             multipv: DEFAULT_MULTIPV,
             syzygy_path: String::new(),
+            eval_file: String::new(),
+            fast_eval_file: String::new(),
+            dual_net_threshold: DEFAULT_DUAL_NET_THRESHOLD,
             idle_decommit_sec: DEFAULT_IDLE_DECOMMIT_SEC,
             auto_stop_stability: DEFAULT_AUTO_STOP_STABILITY,
             move_overhead_ms: DEFAULT_MOVE_OVERHEAD_MS,
@@ -91,14 +158,28 @@ fn compute_time_budgets(
     if usable <= 2 {
         return Some((1, 1));
     }
-    let div = movestogo.unwrap_or(30).max(1);
-    let safe_opt_cap = (usable * 35 / 100).max(1);
-    let safe_max_cap = (usable * 50 / 100).max(safe_opt_cap);
+    // Opening-phase pacing: widening moves-to-go (49 -> 22 by move 28) banks clock while the
+    // game is still theoretical and hands it back to the endgame, where the real decisions are.
+    // v03b regression (Bench 2026-01-01, blitz 15+0.15): a flat 30 divisor plus 90% predictive
+    // cutoff and 4x max multiplier spent 2.1s more of a 15s clock by move 60 than v02e and cost
+    // -0.58 ply of depth from move 30 onward. Caps below are deliberately tight (not 45%/65%).
+    let div = movestogo
+        .unwrap_or_else(|| 50u64.saturating_sub((pos.fullmove_number as u64).min(28)).max(22))
+        .max(1);
+    let (safe_opt_cap, safe_max_cap, max_mult) = if usable < 1500 {
+        let so = (usable * 35 / 100).max(1);
+        let sm = (usable * 50 / 100).max(so);
+        (so, sm, 2u64)
+    } else {
+        let so = (usable * 40 / 100).max(1);
+        let sm = (usable * 55 / 100).max(so);
+        (so, sm, 2u64)
+    };
     let opt = (usable / div)
         .saturating_add((inc * 3) / 4)
         .min(safe_opt_cap)
         .max(1);
-    let max_ms = (opt * 2).min(safe_max_cap).max(opt);
+    let max_ms = (opt * max_mult).min(safe_max_cap).max(opt);
     Some((opt, max_ms))
 }
 
@@ -233,13 +314,134 @@ fn handle_position(tokens: &[&str], pos: &mut Position) {
     }
 }
 
+fn handle_datagen_cli(args: &[String]) {
+    let mut out_path = String::from("selfplay.bullet");
+    let mut games = 100usize;
+    let mut nodes = 5000u64;
+    let mut threads = DEFAULT_THREADS;
+    let mut openings_path = String::new();
+    let mut eval_file = String::new();
+    let mut fast_file = String::new();
+    let mut dual_threshold = 0i32;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if i + 1 < args.len() => {
+                i += 1;
+                out_path = args[i].clone();
+            }
+            "--games" if i + 1 < args.len() => {
+                i += 1;
+                games = args[i].parse().unwrap_or(games);
+            }
+            "--nodes" if i + 1 < args.len() => {
+                i += 1;
+                nodes = args[i].parse().unwrap_or(nodes);
+            }
+            "--threads" if i + 1 < args.len() => {
+                i += 1;
+                threads = args[i].parse().unwrap_or(threads);
+            }
+            "--openings" if i + 1 < args.len() => {
+                i += 1;
+                openings_path = args[i].clone();
+            }
+            "--eval" if i + 1 < args.len() => {
+                i += 1;
+                eval_file = args[i].clone();
+            }
+            "--fast-eval" if i + 1 < args.len() => {
+                i += 1;
+                fast_file = args[i].clone();
+            }
+            "--dual-threshold" if i + 1 < args.len() => {
+                i += 1;
+                dual_threshold = args[i].parse().unwrap_or(0);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut nnue = try_autoload_nnue().0;
+    nnue.dual_threshold = dual_threshold;
+    if !eval_file.is_empty() {
+        match load_big_net(Path::new(&eval_file)) {
+            Ok(n) => nnue.big = Some(n),
+            Err(e) => {
+                eprintln!("datagen error loading big net: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if !fast_file.is_empty() {
+        match load_fast_net(Path::new(&fast_file)) {
+            Ok(n) => nnue.fast = Some(n),
+            Err(e) => {
+                eprintln!("datagen error loading fast net: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let openings = if !openings_path.is_empty() {
+        std::fs::read_to_string(&openings_path)
+            .map(|txt| {
+                txt.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let t0 = Instant::now();
+    match run_datagen(DatagenConfig {
+        games,
+        nodes_per_move: nodes,
+        threads,
+        openings,
+        out_path: out_path.clone(),
+        nnue,
+    }) {
+        Ok((g, pos_count)) => {
+            let secs = t0.elapsed().as_secs_f64();
+            let bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "datagen complete: games={g} unique_positions={pos_count} bytes={bytes} elapsed_s={secs:.2} out={out_path}"
+            );
+        }
+        Err(e) => {
+            eprintln!("datagen failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let _ = win32_mem::set_below_normal_priority();
     engine::init();
 
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "datagen" {
+        handle_datagen_cli(&args[2..]);
+        return;
+    }
+
     let mut opts = UciOptions::default();
+    let (mut nnue_bundle, auto_big, auto_fast) = try_autoload_nnue();
+    opts.eval_file = auto_big;
+    opts.fast_eval_file = auto_fast;
+    let mut active_tb: Option<SyzygyTb> = None;
+
     let mut pos = Position::startpos();
     let mut pool = SearchPool::new(opts.threads);
+    if !nnue_bundle.is_empty() {
+        pool.set_nnue(nnue_bundle.clone());
+    }
 
     let shared = Arc::new(SharedState {
         tt: Mutex::new(create_tt(opts.hash_mb)),
@@ -288,7 +490,7 @@ fn main() {
             Ok(_) => {}
             Err(_) => break,
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             continue;
         }
@@ -300,6 +502,11 @@ fn main() {
                 println!("option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 4096");
                 println!("option name Threads type spin default {DEFAULT_THREADS} min 1 max 64");
                 println!("option name MultiPV type spin default {DEFAULT_MULTIPV} min 1 max 256");
+                println!("option name EvalFile type string default <empty>");
+                println!("option name FastEvalFile type string default <empty>");
+                println!(
+                    "option name DualNetThreshold type spin default {DEFAULT_DUAL_NET_THRESHOLD} min 0 max 2000"
+                );
                 println!("option name SyzygyPath type string default <empty>");
                 println!(
                     "option name IdleDecommitSec type spin default {DEFAULT_IDLE_DECOMMIT_SEC} min 0 max 3600"
@@ -310,7 +517,12 @@ fn main() {
                 println!(
                     "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max 5000"
                 );
-                println!("info string backend {}", attacks::backend_name());
+                println!(
+                    "info string backend {} nnue_simd {} {}",
+                    attacks::backend_name(),
+                    simd_backend_name(),
+                    nnue_bundle.summary()
+                );
                 println!("uciok");
                 let _ = io::stdout().flush();
             }
@@ -351,6 +563,12 @@ fn main() {
                             let clamped = t.clamp(1, 64);
                             opts.threads = clamped;
                             pool.resize(clamped);
+                            if !nnue_bundle.is_empty() {
+                                pool.set_nnue(nnue_bundle.clone());
+                            }
+                            if active_tb.is_some() {
+                                pool.set_syzygy(active_tb.clone());
+                            }
                         }
                     }
                     "multipv" => {
@@ -358,8 +576,77 @@ fn main() {
                             opts.multipv = m.clamp(1, 256);
                         }
                     }
+                    "evalfile" => {
+                        if val.is_empty() || val == "<empty>" {
+                            opts.eval_file.clear();
+                            nnue_bundle.big = None;
+                            pool.set_nnue(nnue_bundle.clone());
+                            println!("info string nnue {}", nnue_bundle.summary());
+                        } else {
+                            match load_big_net(Path::new(&val)) {
+                                Ok(net) => {
+                                    opts.eval_file = val;
+                                    nnue_bundle.big = Some(net);
+                                    pool.set_nnue(nnue_bundle.clone());
+                                    println!("info string nnue {}", nnue_bundle.summary());
+                                }
+                                Err(e) => println!("info string error loading EvalFile: {e}"),
+                            }
+                        }
+                        let _ = io::stdout().flush();
+                    }
+                    "fastevalfile" => {
+                        if val.is_empty() || val == "<empty>" {
+                            opts.fast_eval_file.clear();
+                            nnue_bundle.fast = None;
+                            pool.set_nnue(nnue_bundle.clone());
+                            println!("info string nnue {}", nnue_bundle.summary());
+                        } else {
+                            match load_fast_net(Path::new(&val)) {
+                                Ok(net) => {
+                                    opts.fast_eval_file = val;
+                                    nnue_bundle.fast = Some(net);
+                                    pool.set_nnue(nnue_bundle.clone());
+                                    println!("info string nnue {}", nnue_bundle.summary());
+                                }
+                                Err(e) => println!("info string error loading FastEvalFile: {e}"),
+                            }
+                        }
+                        let _ = io::stdout().flush();
+                    }
+                    "dualnetthreshold" => {
+                        if let Ok(t) = val.parse::<i32>() {
+                            let clamped = t.clamp(0, 2000);
+                            opts.dual_net_threshold = clamped;
+                            nnue_bundle.dual_threshold = clamped;
+                            pool.set_nnue(nnue_bundle.clone());
+                            println!("info string nnue {}", nnue_bundle.summary());
+                            let _ = io::stdout().flush();
+                        }
+                    }
                     "syzygypath" => {
-                        opts.syzygy_path = if val == "<empty>" { String::new() } else { val };
+                        pool.set_syzygy(None);
+                        active_tb = None;
+                        if val.is_empty() || val == "<empty>" {
+                            opts.syzygy_path.clear();
+                        } else {
+                            match SyzygyTb::open(&val) {
+                                Ok(tb) => {
+                                    let max_p = tb.max_pieces();
+                                    opts.syzygy_path = val.clone();
+                                    pool.set_syzygy(Some(tb.clone()));
+                                    active_tb = Some(tb);
+                                    println!(
+                                        "info string syzygy loaded max_pieces={max_p} path={val}"
+                                    );
+                                }
+                                Err(e) => {
+                                    opts.syzygy_path.clear();
+                                    println!("info string error loading SyzygyPath: {e}");
+                                }
+                            }
+                            let _ = io::stdout().flush();
+                        }
                     }
                     "idledecommitsec" => {
                         if let Ok(s) = val.parse::<u64>() {

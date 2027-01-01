@@ -129,6 +129,9 @@ impl TimeManager {
         };
 
         // Score-drop factor: extend up to ~1.8x when eval drops sharply.
+        // Deliberately NOT depth/TC-specific: on a noise-dominated eval (pre-NNUE PST bootstrap)
+        // a "60cp drop" is mostly search noise, and reacting to it burned the blitz clock
+        // (measured 2026-01-01: -0.58 ply from move 30 onward, -61 Elo over 40 games).
         if let Some(prev) = self.prev_score {
             let drop = prev - score;
             if drop > 45 {
@@ -139,7 +142,7 @@ impl TimeManager {
         }
         self.prev_score = Some(score);
 
-        // Mild best-move stability discount.
+        // Mild best-move stability discount / fresh-best-move boost.
         if self.stability >= 5 {
             factor *= 0.88;
         } else if self.stability == 0 {

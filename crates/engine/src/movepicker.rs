@@ -50,13 +50,14 @@ pub struct PickedMove {
     /// For noisy moves: `1` = `see_ge(0)` passed, `-1` = `see_ge(0)` failed, `0` = unchecked (TT move).
     pub see_state: i8,
     pub is_priority_quiet: bool,
-    /// Precomputed quiet history score (valid for `Stage::Quiet`; `0` for priority quiets/noisy).
+    /// Precomputed quiet history score (valid for `Stage::Quiet`) or capture history score (for noisy).
     pub score: i32,
 }
 
 pub struct MovePicker {
     stage: Stage,
     skip_quiets: bool,
+    ply: usize,
     tt_move: Move,
     killer1: Move,
     killer2: Move,
@@ -64,7 +65,7 @@ pub struct MovePicker {
     list: MoveList,
     scores: [MaybeUninit<i32>; 256],
     idx: usize,
-    bad_noisy: [MaybeUninit<Move>; 64],
+    bad_noisy: [MaybeUninit<(Move, i32)>; 64],
     bad_len: usize,
     bad_idx: usize,
     enemy_threats: Option<u64>,
@@ -98,6 +99,7 @@ impl MovePicker {
                 Stage::GenNoisy
             },
             skip_quiets: false,
+            ply,
             tt_move: valid_tt,
             killer1: k1,
             killer2: k2,
@@ -161,6 +163,21 @@ impl MovePicker {
     }
 
     #[inline(always)]
+    fn capture_hist(pos: &Position, hist: &HistoryTables, mv: Move) -> i32 {
+        let moving = pos.piece_at(mv.from());
+        let captured_pt = if mv.is_en_passant() {
+            PieceType::Pawn
+        } else {
+            pos.piece_at(mv.to()).piece_type()
+        };
+        if captured_pt != PieceType::None && moving.is_some() {
+            hist.capture_score(moving.index(), mv.to(), captured_pt)
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
     pub fn score_noisy(pos: &Position, hist: &HistoryTables, mv: Move) -> i32 {
         let moving = pos.piece_at(mv.from());
         let captured_pt = if mv.is_en_passant() {
@@ -214,16 +231,17 @@ impl MovePicker {
                         if mv == self.tt_move {
                             continue;
                         }
+                        let cap_h = Self::capture_hist(pos, hist, mv);
                         if pos.see_ge(mv, 0) {
                             return Some(PickedMove {
                                 mv,
                                 is_noisy: true,
                                 see_state: 1,
                                 is_priority_quiet: false,
-                                score: 0,
+                                score: cap_h,
                             });
                         } else if self.bad_len < self.bad_noisy.len() {
-                            self.bad_noisy[self.bad_len].write(mv);
+                            self.bad_noisy[self.bad_len].write((mv, cap_h));
                             self.bad_len += 1;
                         }
                     }
@@ -321,6 +339,7 @@ impl MovePicker {
                         }
                         let pt = pos.piece_at(mv.from()).piece_type();
                         let s = hist.main_and_threat_score(side, pt, mv, threats)
+                            + hist.low_ply_score(self.ply, mv)
                             + hist.cont_score(
                                 side,
                                 pt,
@@ -361,14 +380,14 @@ impl MovePicker {
                 }
                 Stage::BadNoisy => {
                     if self.bad_idx < self.bad_len {
-                        let mv = unsafe { self.bad_noisy[self.bad_idx].assume_init() };
+                        let (mv, cap_h) = unsafe { self.bad_noisy[self.bad_idx].assume_init() };
                         self.bad_idx += 1;
                         return Some(PickedMove {
                             mv,
                             is_noisy: true,
                             see_state: -1,
                             is_priority_quiet: false,
-                            score: 0,
+                            score: cap_h,
                         });
                     }
                     self.stage = Stage::Done;
@@ -402,7 +421,8 @@ impl QMovePicker {
             let s = if mv.is_noisy() {
                 100_000 + MovePicker::score_noisy(pos, hist, mv)
             } else {
-                0
+                let pt = pos.piece_at(mv.from()).piece_type();
+                hist.main_and_threat_score(pos.side, pt, mv, 0)
             };
             scores[i].write(s);
         }

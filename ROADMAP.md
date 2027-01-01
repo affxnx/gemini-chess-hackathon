@@ -19,16 +19,21 @@
 - [x] Single-pass `MultiPV` (`1.75×–2.55×`, target `<= 1.2×` in Phase 4), Node-Fraction Time Management (0-timeout verified), Thread-Diverse Persistent Lazy SMP (`Threads=3` default, `177–247 µs` stop latency) + `best_thread` voting (`+168.40 Elo` 3T vs 1T)
 
 ## Phase 3 — Colab Pro A100 Dual-Net NNUE Architecture & Training
-- AVX2 INT16/INT8 + WASM SIMD128 SCReLU Pairwise NNUE with horizontal king mirroring, King Buckets (`768x16 -> 1024+`), `8` output buckets, Finny Tables
-- Dual-Net inference: L2-resident Fast Net for easy/pruned nodes + Big Net for sharp/contested nodes (`< 15-20 MiB` native via `MapViewOfFile`)
-- `Bullet` CUDA training on Colab Pro A100 streaming CC0 datasets + iterative self-play from 5 TB Google Drive
-- Strict 4-way reflection-safe dedup (`canon_key_4way`) and calibrated low-WDL distillation on held-out validation
+- [x] Unified SIMD NNUE inference (`crates/engine/src/nnue.rs`): AVX2 INT16/INT8 + WASM SIMD128 + scalar parity, horizontal king mirroring, `768x10hm` king buckets, `8` `MaterialCount` output buckets, Finny tables, lazy accumulator stack, 64B Bullet padding
+- [x] Three topologies from one generic path: `FastNet = PairwiseNet<128,1>` (`194 KiB`), `BigNet::Pairwise1L = PairwiseNet<1024,10>` (`15.02 MiB`), `BigNet::Deep4L = DeepNet<1024,10>` (`15.15 MiB`, `16 -> 32 -> 1` head)
+- [x] Zero-copy `MapViewOfFile` weight loading (`~0 MiB` Private RAM overhead) and Dual-Net threshold routing
+- [x] `crates/engine/src/datagen.rs`: exact 32-byte `bulletformat::ChessBoard` writer, `canon_key_4way` 4-way reflection-safe dedup, multi-threaded self-play CLI
+- [x] Bullet CUDA trainers + `verify_weights.py` + 1-click `trainer/colab_train_nnue.ipynb` (disk-safe shard streaming)
+- [ ] Train `Deep4L` v1 + `FastNet` on Colab Pro A100 (`linrock/bullet-training-data` S2), validate vs PST baseline
+- [ ] Self-play refinement (`datagen` at `15K–40K` nodes/move) + `v2`/`v3` retrain with calibrated low-WDL distillation on a held-out split
+- [ ] Architecture scaling (`1024 -> 1536` pairwise hidden or `16` input buckets) only if measured beneficial
 
 ## Phase 4 — SPSA Tuning, LLVM-23 PGO & Dual-Mode Stockfish 19 Push
-- SPSA / coordinate tuning of search margins, LMR curve, singular/ProbCut thresholds, TT PV preservation, history gravity, MultiPV reuse, TM
-- True LLVM-23 PGO Skylake binary (`x86_64-pc-windows-msvc`, `-C target-cpu=skylake`, `lto=fat`, `codegen-units=1`, `panic=abort`)
-- Syzygy 3-4-piece WDL root + interior probing
-- Dual-Mode benchmarks vs Stockfish 19: Regular (`equal-node` + `equal-clock` STC/LTC/3T) & Infinite Mode (`D20->D30->D35->D40+`, `MultiPV=5` overhead, deep tactical/fortress/positional suites)
+- [x] Syzygy 3–4-piece WDL root + interior probing (`crates/engine/src/syzygy.rs`, `max_pieces=4` cap for the `Syzygy345` set, root blunder filter, PV score clamping)
+- [x] Time management rebuilt after the blitz `15+0.15` starvation regression (see `EXPERIMENT_LOG.md` entries 006–007): widening moves-to-go `49 -> 22`, tight `40%/55%` caps, `max_mult = 2`, noise-tolerant score-drop factors
+- [ ] SPSA / coordinate tuning of search margins, LMR curve, singular/ProbCut thresholds, TT PV preservation, history gravity, MultiPV reuse, TM — calibrated on the real `Deep4L` NNUE, gated on multi-TC + equal-node
+- [ ] LLVM-23 PGO Skylake binary (`x86_64-pc-windows-msvc`, `-C target-cpu=skylake`, `lto=fat`, `codegen-units=1`, `panic=abort`), `.profraw`/`.profdata` deleted immediately after merge
+- [ ] Dual-Mode benchmarks vs Stockfish 19: Equal-Node (`50K–500K` nodes/move), equal-clock STC/Blitz/LTC (`15+0.15`, `60+0.6`), and Infinite Mode (`D25 -> D35 -> D40+`, `MultiPV=5` overhead, deep tactical/fortress/positional suites)
 
 ## Phase 5 — Live Gemini API Runtime Web Platform & Public Deployment
 - Browser-native WASM SIMD128 chess engine (`$0` server CPU, live `go infinite` + play)

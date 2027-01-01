@@ -101,13 +101,17 @@ pub struct HistoryTables {
     cont_opp: ContTable,
     /// Shared 2/4/6-ply own -> us continuation (`i8`, `144 KB`).
     cont_own: ContTable,
+    /// Low-ply butterfly history (`[ply < 4][from][to]` = `32 KB`).
+    low_ply: Box<[[[i16; 64]; 64]; 4]>,
     /// Killer moves per ply.
     pub killers: [[Move; 2]; 128],
     /// Countermoves indexed by `[prev_piece][prev_to]`.
     pub counter_moves: [[Move; 64]; 12],
-    /// Residual Correction History tables (`49.5 KB`).
+    /// Residual Correction History tables (`81.5 KB`).
     pawn_corr: Box<[[i16; CORR_SIZE]; 2]>,
     non_pawn_corr: Box<[[[i16; CORR_SIZE]; 2]; 2]>,
+    minor_corr: Box<[[i16; CORR_SIZE]; 2]>,
+    major_corr: Box<[[i16; CORR_SIZE]; 2]>,
     cont_corr: Box<[[[i16; 64]; 6]; 2]>,
 }
 
@@ -125,10 +129,13 @@ impl HistoryTables {
             capture: box_zeroed(),
             cont_opp: ContTable::new(),
             cont_own: ContTable::new(),
+            low_ply: box_zeroed(),
             killers: [[Move::NONE; 2]; 128],
             counter_moves: [[Move::NONE; 64]; 12],
             pawn_corr: box_zeroed(),
             non_pawn_corr: box_zeroed(),
+            minor_corr: box_zeroed(),
+            major_corr: box_zeroed(),
             cont_corr: box_zeroed(),
         }
     }
@@ -139,11 +146,30 @@ impl HistoryTables {
         zero_box(&mut self.capture);
         self.cont_opp.clear();
         self.cont_own.clear();
+        zero_box(&mut self.low_ply);
         self.killers = [[Move::NONE; 2]; 128];
         self.counter_moves = [[Move::NONE; 64]; 12];
         zero_box(&mut self.pawn_corr);
         zero_box(&mut self.non_pawn_corr);
+        zero_box(&mut self.minor_corr);
+        zero_box(&mut self.major_corr);
         zero_box(&mut self.cont_corr);
+    }
+
+    #[inline(always)]
+    pub fn low_ply_score(&self, ply: usize, mv: Move) -> i32 {
+        if ply < 4 {
+            (self.low_ply[ply][mv.from().index()][mv.to().index()] as i32) / 2
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    pub fn update_low_ply(&mut self, ply: usize, mv: Move, bonus: i32) {
+        if ply < 4 {
+            gravity_i16(&mut self.low_ply[ply][mv.from().index()][mv.to().index()], bonus);
+        }
     }
 
     #[inline(always)]
@@ -268,7 +294,7 @@ impl HistoryTables {
         );
     }
 
-    /// Apply all 4 Correction History tables (`pawn`, `non_pawn[W]`, `non_pawn[B]`, `cont`).
+    /// Apply all 6 Correction History tables (`pawn`, 2x `non_pawn`, `minor`, `major`, `cont`).
     #[inline]
     pub fn correct_eval(
         &self,
@@ -280,10 +306,14 @@ impl HistoryTables {
         let pawn_idx = (pos.pawn_key as usize) & CORR_MASK;
         let w_np_idx = (pos.non_pawn_key[0] as usize) & CORR_MASK;
         let b_np_idx = (pos.non_pawn_key[1] as usize) & CORR_MASK;
+        let minor_idx = (pos.minor_key as usize) & CORR_MASK;
+        let major_idx = (pos.major_key as usize) & CORR_MASK;
 
         let mut corr = self.pawn_corr[us][pawn_idx] as i32
             + self.non_pawn_corr[us][0][w_np_idx] as i32
-            + self.non_pawn_corr[us][1][b_np_idx] as i32;
+            + self.non_pawn_corr[us][1][b_np_idx] as i32
+            + self.minor_corr[us][minor_idx] as i32
+            + self.major_corr[us][major_idx] as i32;
         if let Some((ppt, pto)) = prev1 {
             corr += self.cont_corr[us][ppt.index()][rel_sq(pos.side.flip(), pto)] as i32;
         }
@@ -308,13 +338,17 @@ impl HistoryTables {
         let pawn_idx = (pos.pawn_key as usize) & CORR_MASK;
         let w_np_idx = (pos.non_pawn_key[0] as usize) & CORR_MASK;
         let b_np_idx = (pos.non_pawn_key[1] as usize) & CORR_MASK;
+        let minor_idx = (pos.minor_key as usize) & CORR_MASK;
+        let major_idx = (pos.major_key as usize) & CORR_MASK;
 
-        corr_gravity(&mut self.pawn_corr[us][pawn_idx], err, w);
-        corr_gravity(&mut self.non_pawn_corr[us][0][w_np_idx], err, (w * 3) / 4);
-        corr_gravity(&mut self.non_pawn_corr[us][1][b_np_idx], err, (w * 3) / 4);
+        corr_gravity(&mut self.pawn_corr[us][pawn_idx], err, w / 2);
+        corr_gravity(&mut self.non_pawn_corr[us][0][w_np_idx], err, w / 3);
+        corr_gravity(&mut self.non_pawn_corr[us][1][b_np_idx], err, w / 3);
+        corr_gravity(&mut self.minor_corr[us][minor_idx], err, w / 3);
+        corr_gravity(&mut self.major_corr[us][major_idx], err, w / 3);
         if let Some((ppt, pto)) = prev1 {
             let p_idx = rel_sq(pos.side.flip(), pto);
-            corr_gravity(&mut self.cont_corr[us][ppt.index()][p_idx], err, w / 2);
+            corr_gravity(&mut self.cont_corr[us][ppt.index()][p_idx], err, w / 4);
         }
     }
 }

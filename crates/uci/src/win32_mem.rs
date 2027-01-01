@@ -249,6 +249,14 @@ mod imp {
         }
     }
 
+    impl AsRef<[u8]> for MappedFile {
+        fn as_ref(&self) -> &[u8] {
+            self.as_bytes()
+        }
+    }
+
+    impl engine::nnue::WeightBytes for MappedFile {}
+
     impl Drop for MappedFile {
         fn drop(&mut self) {
             unsafe {
@@ -320,6 +328,36 @@ mod tests {
         let mapped = MappedFile::open(&path).expect("MapViewOfFile open");
         assert_eq!(mapped.as_bytes(), payload);
         drop(mapped);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn map_view_of_file_loads_fastnet_nnue_zero_copy() {
+        engine::init();
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("engine_fastnet_mmap_{}.bin", std::process::id()));
+        let bytes = engine::nnue::make_synthetic_weights::<128, 1>(0x55AA);
+        std::fs::write(&path, &bytes).expect("write synthetic fastnet");
+
+        let mapped = MappedFile::open(&path).expect("open mmap fastnet");
+        let net_mmap = engine::FastNet::from_storage(Box::new(mapped)).expect("parse mmap net");
+        let net_vec = engine::FastNet::from_bytes(bytes).expect("parse vec net");
+
+        let pos = engine::Position::startpos();
+        let mut a0 = engine::nnue::AlignedAcc::<128>::default();
+        let mut a1 = engine::nnue::AlignedAcc::<128>::default();
+        net_mmap.refresh_full(&pos, 0, &mut a0);
+        net_mmap.refresh_full(&pos, 1, &mut a1);
+        let ev_mmap = net_mmap.forward_simd(&a0.data, &a1.data, engine::nnue::output_bucket(&pos));
+
+        let mut b0 = engine::nnue::AlignedAcc::<128>::default();
+        let mut b1 = engine::nnue::AlignedAcc::<128>::default();
+        net_vec.refresh_full(&pos, 0, &mut b0);
+        net_vec.refresh_full(&pos, 1, &mut b1);
+        let ev_vec = net_vec.forward_simd(&b0.data, &b1.data, engine::nnue::output_bucket(&pos));
+
+        assert_eq!(ev_mmap, ev_vec);
+        drop(net_mmap);
         let _ = std::fs::remove_file(&path);
     }
 }

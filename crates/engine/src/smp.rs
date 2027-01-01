@@ -6,9 +6,11 @@
 
 use crate::board::Position;
 use crate::history::HistoryTables;
+use crate::nnue::{NnueBundle, NnueEvalState};
 use crate::search::{PvLine, SearchLimits, SearchResult, Searcher};
+use crate::syzygy::SyzygyTb;
 use crate::tt::{TranspositionTable, SCORE_MATE_THRESHOLD};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -20,6 +22,9 @@ struct SearchJob {
     pos: Position,
     limits: SearchLimits,
     tt: Arc<TranspositionTable>,
+    nnue: NnueBundle,
+    tb: Option<SyzygyTb>,
+    shared_nodes: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     on_info: InfoCallback,
     on_done: DoneCallback,
@@ -28,6 +33,9 @@ struct SearchJob {
 struct PoolState {
     generation: u64,
     clear_gen: u64,
+    nnue_gen: u64,
+    nnue_bundle: NnueBundle,
+    tb: Option<SyzygyTb>,
     shutdown: bool,
     job: Option<Arc<SearchJob>>,
     active_workers: usize,
@@ -58,6 +66,9 @@ impl SearchPool {
             state: Mutex::new(PoolState {
                 generation: 0,
                 clear_gen: 0,
+                nnue_gen: 0,
+                nnue_bundle: NnueBundle::none(),
+                tb: None,
                 shutdown: false,
                 job: None,
                 active_workers: 0,
@@ -104,6 +115,21 @@ impl SearchPool {
         st.clear_gen = st.clear_gen.wrapping_add(1);
     }
 
+    pub fn set_nnue(&self, bundle: NnueBundle) {
+        self.stop_search();
+        let mut st = self.shared.state.lock().unwrap();
+        st.nnue_bundle = bundle;
+        st.nnue_gen = st.nnue_gen.wrapping_add(1);
+    }
+
+    pub fn set_syzygy(&self, tb: Option<SyzygyTb>) {
+        self.stop_search();
+        let mut st = self.shared.state.lock().unwrap();
+        st.tb = tb;
+        // Release any tb Arc still held by the previous job so tb_free() runs immediately on reload.
+        st.job = None;
+    }
+
     pub fn resize(&mut self, threads: usize) {
         let clamped = threads.clamp(1, 64);
         if clamped == self.threads {
@@ -140,11 +166,17 @@ impl SearchPool {
         for slot in &mut st.results {
             *slot = None;
         }
+        let nnue = st.nnue_bundle.clone();
+        let tb = st.tb.clone();
+        let shared_nodes = Arc::new(AtomicU64::new(0));
         st.job = Some(Arc::new(SearchJob {
             generation: gen,
             pos,
             limits,
             tt,
+            nnue,
+            tb,
+            shared_nodes,
             stop,
             on_info,
             on_done,
@@ -186,11 +218,13 @@ impl Drop for SearchPool {
 
 fn worker_loop(tid: usize, _total_threads: usize, shared: Arc<PoolShared>) {
     let mut hist = HistoryTables::new();
+    let mut nnue_state = NnueEvalState::new(NnueBundle::none(), crate::MAX_PLY as usize);
     let mut seen_gen = 0u64;
     let mut seen_clear_gen = 0u64;
+    let mut seen_nnue_gen = 0u64;
 
     loop {
-        let (job, should_clear) = {
+        let (job, should_clear, reload_nnue) = {
             let mut st = shared.state.lock().unwrap();
             loop {
                 if st.shutdown {
@@ -201,7 +235,9 @@ fn worker_loop(tid: usize, _total_threads: usize, shared: Arc<PoolShared>) {
                         seen_gen = j.generation;
                         let clr = st.clear_gen != seen_clear_gen;
                         seen_clear_gen = st.clear_gen;
-                        break (Arc::clone(j), clr);
+                        let rn = st.nnue_gen != seen_nnue_gen;
+                        seen_nnue_gen = st.nnue_gen;
+                        break (Arc::clone(j), clr, rn);
                     }
                 }
                 st = shared.job_cv.wait(st).unwrap();
@@ -210,6 +246,9 @@ fn worker_loop(tid: usize, _total_threads: usize, shared: Arc<PoolShared>) {
 
         if should_clear {
             hist.clear();
+        }
+        if reload_nnue {
+            nnue_state = NnueEvalState::new(job.nnue.clone(), crate::MAX_PLY as usize);
         }
 
         // Thread diversity offsets (zero effect on tid == 0).
@@ -221,7 +260,9 @@ fn worker_loop(tid: usize, _total_threads: usize, shared: Arc<PoolShared>) {
         };
 
         let mut pos = job.pos.clone();
-        let mut searcher = Searcher::new_with_history(&job.tt, Arc::clone(&job.stop), hist);
+        let mut searcher = Searcher::new_with_state(&job.tt, Arc::clone(&job.stop), hist, nnue_state);
+        searcher.tb = job.tb.clone();
+        searcher.shared_nodes = Some(Arc::clone(&job.shared_nodes));
         searcher.thread_id = tid;
         searcher.aspiration_offset = asp_offset;
         searcher.lmr_offset = lmr_offset;
@@ -254,11 +295,17 @@ fn worker_loop(tid: usize, _total_threads: usize, shared: Arc<PoolShared>) {
                 (job.on_info)(pv_line);
             }
         });
-        hist = searcher.into_history();
+        let (h_back, n_back) = searcher.into_state();
+        hist = h_back;
+        nnue_state = n_back;
+        // Ensure `job` (including `tb` Arc) drops before waiting for the next search.
+        let stop_arc = Arc::clone(&job.stop);
+        let on_done_cb = Arc::clone(&job.on_done);
+        drop(job);
 
         // Main thread completing triggers immediate stop of all helper threads.
         if tid == 0 {
-            job.stop.store(true, Ordering::Release);
+            stop_arc.store(true, Ordering::Release);
         }
 
         let finalize_pack = {
@@ -285,7 +332,7 @@ fn worker_loop(tid: usize, _total_threads: usize, shared: Arc<PoolShared>) {
             let winner_differs = winner.best_move.0 != t0_best_raw
                 || winner.completed_depth > t0_depth
                 || t0_depth == 0;
-            (job.on_done)(&winner, winner_differs);
+            (on_done_cb)(&winner, winner_differs);
 
             let mut st = shared.state.lock().unwrap();
             st.last_result = Some(winner);

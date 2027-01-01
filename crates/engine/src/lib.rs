@@ -2,14 +2,18 @@
 
 pub mod attacks;
 pub mod board;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod datagen;
 pub mod eval;
 pub mod history;
 pub mod meta;
 pub mod movegen;
 pub mod movepicker;
+pub mod nnue;
 pub mod search;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod smp;
+pub mod syzygy;
 pub mod time_mgmt;
 pub mod tt;
 pub mod types;
@@ -21,13 +25,19 @@ pub use movegen::{
     divide, generate_legal, generate_noisy, generate_quiets, perft, perft_verify_invariants,
     MoveList,
 };
+pub use nnue::{
+    BigNet, BigPairwiseNet, DeepBigNet, FastNet, NnueBundle, NnueEvalState, PairwiseNet,
+    WeightBytes,
+};
 pub use search::{PvLine, SearchLimits, SearchResult, Searcher};
 #[cfg(not(target_arch = "wasm32"))]
 pub use smp::SearchPool;
+pub use syzygy::{SyzygyTb, TbWdl};
 pub use time_mgmt::{Clock, TimeManager};
 pub use tt::{
     buckets_for_mb, score_from_tt, score_to_tt, HeapTTStorage, TTBound, TTBucket, TTProbe,
     TTStorage, TranspositionTable, MAX_PLY, SCORE_INF, SCORE_MATE, SCORE_MATE_THRESHOLD,
+    SCORE_NONE, SCORE_TB_THRESHOLD, SCORE_TB_WIN,
 };
 pub use types::{CastlingRights, Color, Move, Piece, PieceType, Square};
 
