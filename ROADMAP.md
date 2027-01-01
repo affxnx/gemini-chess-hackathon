@@ -50,6 +50,19 @@ Every step below is gated on measured numbers, not adjectives.
 - [ ] Self-play refinement (`datagen` at `15K–40K` nodes/move) + `v2`/`v3` retrain with calibrated low-WDL distillation on a held-out split
 - [ ] Architecture scaling (`1024 -> 1536` pairwise hidden or `16` input buckets) only if measured beneficial
 
+### v2 architecture candidates (driven by the measured NPS table in `EXPERIMENT_LOG.md` entry 010)
+| Candidate | L0 bytes | Expected NPS (1T) | Why |
+|---|---|---|---|
+| `FastNet128` (`768x1 -> 128 pair`) | `196 KB` | `~1.9 M` | L2-resident, ~free vs PST; weakest eval |
+| **`FastNet256`** (`768x1 -> 256 pair`) | `393 KB` | `~1.5 M` (estimate) | still L2/L3-resident, 2x capacity |
+| `Pairwise1L1024` (`768x10hm -> 1024x1`) | `15.0 MiB` | `0.7–0.96 M` | 2x faster than Deep4L at same L0 |
+| `Deep4L1024` (`768x10hm -> 1024 -> 16 -> 32 -> 1`) | `15.0 MiB` | `0.36–0.45 M` | strongest eval, SF-class speed only |
+| `Deep4L512` (`768x10hm -> 512 -> 16 -> 32 -> 1`) | `7.5 MiB` | `~0.8 M` (estimate) | half the L0 traffic of 1024 |
+
+Rule: pick the architecture that wins **equal-clock** play, not the one with the lowest equal-node loss.
+Dual-Net routing (`DualNetThreshold > 0`) uses the fast net off-PV and the big net on PV, so the big net's
+per-node cost only applies where moves are actually chosen.
+
 ## Phase 4 — SPSA Tuning, LLVM-23 PGO & Dual-Mode Stockfish 19 Push
 - [x] Syzygy 3–4-piece WDL root + interior probing (`crates/engine/src/syzygy.rs`, `max_pieces=4` cap for the `Syzygy345` set, root blunder filter, PV score clamping)
 - [x] Time management rebuilt after the blitz `15+0.15` starvation regression (see `EXPERIMENT_LOG.md` entries 006–007): widening moves-to-go `49 -> 22`, tight `40%/55%` caps, `max_mult = 2`, noise-tolerant score-drop factors
