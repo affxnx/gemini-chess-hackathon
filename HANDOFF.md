@@ -1,9 +1,8 @@
 # HANDOFF — clean-room Rust chess engine vs Stockfish 19
 
-Written 2027-01-01 ~18:15 local (UTC+5). Repo `C:\Users\Affan\Documents\Hackathon`
-(`https://github.com/affxnx/gemini-chess-hackathon`, branch `main`). Uncommitted work at the
-time of writing: the `BenchStats` instrumentation (see §9) — commit it before anything else.
-Everything below is measured; numbers live in `EXPERIMENT_LOG.md` (entries 001–026).
+Updated 2027-01-01 ~18:25 local (UTC+5). Repo `C:\Users\Affan\Documents\Hackathon`
+(`https://github.com/affxnx/gemini-chess-hackathon`, branch `main`, HEAD `a440bb0`). Everything below
+is measured; numbers live in `EXPERIMENT_LOG.md` (entries 001–028).
 
 **Priority per the owner's master directive (2027-01-01): engine only.** Gemini app, frontend,
 deployment, video, branding are deferred. Audited HEAD was `c743efb`; that audit produced this
@@ -161,28 +160,27 @@ Depth at `15+0.15` (recomputed with a correct PGN parser): ours late **12.80**, 
 
 ## 8. Next steps (ordered, engine only)
 
-1. **Commit §9's uncommitted instrumentation** + `bench_scripts/bench_stats.py` + `docs/research/*`.
-2. **v2 net lands** → move v1 aside → `python trainer\verify_weights.py weights\nnue_big_deep.bin`
+1. **v2 net lands** → move v1 aside → `python trainer\verify_weights.py weights\nnue_big_deep.bin`
    → 60-game duel `5+0.05` v2 vs v1 (same binary `uci_v03k.exe`, `EvalFile` swapped) →
    re-sweep `EvalScale` (WDL 0.75 changes the output scale; 250 may no longer be optimal) →
    `15+0.15` vs SF19 rematch, equal-node 50K vs SF19.
-3. **Fix `trainer/colab_train_v3_pairwise.ipynb`: `SUPERBATCHES` 400 → 800** (400 SB = 9.1 epochs,
+2. **Fix `trainer/colab_train_v3_pairwise.ipynb`: `SUPERBATCHES` 400 → 800** (400 SB = 9.1 epochs,
    comment says 18), then run Pairwise1L-1024 (~2x faster eval, 269 ns) and duel at equal clock.
-4. **Aspiration fix (E1)**: score-scaled window + depth backoff on repeated fail-high + fail cap;
+3. **Aspiration fix (E1)**: score-scaled window + depth backoff on repeated fail-high + fail cap;
    gate on node table (endgame/kiwipete should drop 1.7–2.2x) then 60-game `5+0.05` duel
    `run_net_duel.ps1 -OptA "TuneAsp=64"` vs default as a quick option-only screen first.
-5. **Soundness investigation** (forensics finding 1): root-vs-child invariant test; ablate CorrHist
+4. **Soundness investigation** (forensics finding 1): root-vs-child invariant test; ablate CorrHist
    (`correct_eval` clamp `CORR_MAX`, `history.rs:20`) and TT-`refined` eval; `single-PV == MultiPV`
    invariant. Turn `forensics-cases.json` into a Python regression harness
    (`bench_scripts/forensics_check.py`).
-6. **Margin re-tune at EvalScale 250, one mechanism per 60-game duel** (E2): `TuneRfp`
+5. **Margin re-tune at EvalScale 250, one mechanism per 60-game duel** (E2): `TuneRfp`
    {20,30,45,60,75}, `TuneNmp` {3,4}, `TuneFut/TuneFutDepth`, `TuneLmrScale` {1100,1200}; never
    bundle them again (log 024). Option-only, no rebuild.
-7. **Pawn history (E3)**, **TT in qsearch (E4)**, **LMR v2 (E5)**, **fix dead SEE-quiet prune (E6)**,
+6. **Pawn history (E3)**, **TT in qsearch (E4)**, **LMR v2 (E5)**, **fix dead SEE-quiet prune (E6)**,
    fail-low history (E7), SE recalibration (E8) — per the search plan, each behind a knob + gate.
-8. NNUE: `DeepNet<HL,IB>` generic refactor → `DeepNet<512,16>` (12.08 MiB, ~314 ns) or distilled
+7. NNUE: `DeepNet<HL,IB>` generic refactor → `DeepNet<512,16>` (12.08 MiB, ~314 ns) or distilled
    Pairwise1L-512@16; independent validation set design in `nnue-architecture-survey.md`.
-9. Final: PGO rebuild, full SF19 gates, docs sync.
+8. Final: PGO rebuild, full SF19 gates, docs sync.
 
 ## 9. Uncommitted work at handoff (`crates/engine/src/search.rs`, `crates/uci/src/main.rs`)
 
