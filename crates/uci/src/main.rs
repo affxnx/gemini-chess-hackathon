@@ -551,6 +551,8 @@ fn main() {
                 println!("option name TuneFut type spin default {} min 0 max 400", d.fut);
                 println!("option name TuneFutDepth type spin default {} min 0 max 300", d.fut_depth);
                 println!("option name TuneSeeQuiet type spin default {} min 0 max 200", d.see_quiet);
+                println!("option name TuneSeeNoisy type spin default {} min 0 max 80", d.see_noisy);
+                println!("option name TuneLmrScale type spin default {} min 512 max 1536", d.lmr_scale);
                 println!("option name TuneAsp type spin default {} min 4 max 200", d.asp);
                 println!(
                     "info string backend {} nnue_simd {} {}",
@@ -689,9 +691,19 @@ fn main() {
                             opts.tune.fut_depth = v.clamp(0, 300);
                         }
                     }
-                    "tuneseequiet" => {
+                    "tuneseenoisy" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.see_noisy = v.clamp(0, 80);
+                        }
+                    }
+                    "tunesequiet" => {
                         if let Ok(v) = val.parse::<i32>() {
                             opts.tune.see_quiet = v.clamp(0, 200);
+                        }
+                    }
+                    "tunelmrscale" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.lmr_scale = v.clamp(512, 1536);
                         }
                     }
                     "tuneasp" => {

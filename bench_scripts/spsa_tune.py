@@ -27,16 +27,18 @@ FASTCHESS = r"C:\Users\Affan\Documents\Chess-And-System\ChessBench\fastchess.exe
 OPENINGS = r"C:\Users\Affan\Documents\Chess-And-System\ChessBench\openings.epd"
 BENCH = r"C:\Users\Affan\Documents\Hackathon\bench_logs"
 
-# name -> (init, min, max, a_scale)
+# name -> (init, min, max, step_scale)
+# The scale is relative to the SPSA perturbation c_k (30 at k=1): a param with
+# scale 1.0 is perturbed by +-30 on the first iteration.
 PARAMS = {
-    "TuneLmrQuiet": (0, -256, 320, 1.0),
-    "TuneLmrNoisy": (0, -256, 320, 1.0),
-    "TuneRfp": (75, 40, 130, 1.0),
-    "TuneNmp": (3, 1, 6, 1.0),
-    "TuneFut": (110, 40, 220, 1.0),
-    "TuneFutDepth": (95, 30, 180, 1.0),
-    "TuneSeeQuiet": (60, 20, 140, 1.0),
-    "TuneAsp": (16, 6, 60, 1.0),
+    "TuneLmrQuiet": (0, -160, 256, 1.0),
+    "TuneLmrNoisy": (0, -160, 256, 1.0),
+    "TuneRfp": (75, 25, 160, 0.5),
+    "TuneNmp": (3, 1, 6, 0.033),
+    "TuneFut": (110, 30, 400, 1.0),
+    "TuneFutDepth": (95, 20, 300, 0.7),
+    "TuneSeeQuiet": (60, 20, 140, 0.5),
+    "TuneAsp": (16, 8, 96, 0.5),
 }
 
 

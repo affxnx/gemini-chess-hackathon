@@ -56,6 +56,10 @@ pub struct TuneParams {
     pub fut_depth: i32,
     /// SEE pruning margin per depth for quiet moves.
     pub see_quiet: i32,
+    /// SEE pruning margin for noisy moves (`-see_noisy * depth * depth`).
+    pub see_noisy: i32,
+    /// Linear scale on the LMR table (1024 = unchanged).
+    pub lmr_scale: i32,
     /// Aspiration window half-width at the root (cp).
     pub asp: i32,
 }
@@ -70,6 +74,8 @@ impl Default for TuneParams {
             fut: 110,
             fut_depth: 95,
             see_quiet: 60,
+            see_noisy: 20,
+            lmr_scale: 1024,
             asp: 16,
         }
     }
@@ -841,7 +847,7 @@ impl<'a> Searcher<'a> {
                 if depth <= 8 && !mv.is_promotion() && !direct_check {
                     if is_noisy {
                         if see_state != 1 {
-                            let see_margin = -20 * depth * depth;
+                            let see_margin = -self.tune.see_noisy * depth * depth;
                             if !pos.see_ge(mv, see_margin) {
                                 continue;
                             }
@@ -944,6 +950,8 @@ impl<'a> Searcher<'a> {
                 if depth >= 3 && moves_searched >= 2 + (IS_PV as u32) && !is_good_noisy {
                     let mut r_1024 =
                         lmr[depth.min(63) as usize][(moves_searched.min(63)) as usize]
+                            * self.tune.lmr_scale
+                            / 1024
                             + self.lmr_offset;
                     if IS_PV || tt_pv {
                         r_1024 -= 1024;
