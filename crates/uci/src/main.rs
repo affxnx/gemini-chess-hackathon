@@ -160,23 +160,14 @@ fn compute_time_budgets(
     if usable <= 2 {
         return Some((1, 1));
     }
-    // Opening-phase pacing: widening moves-to-go (49 -> 22 by move 28) banks clock while the
-    // game is still theoretical and hands it back to the endgame, where the real decisions are.
-    // v03b regression (Bench 2026-01-01, blitz 15+0.15): a flat 30 divisor plus 90% predictive
-    // cutoff and 4x max multiplier spent 2.1s more of a 15s clock by move 60 than v02e and cost
-    // -0.58 ply of depth from move 30 onward. Caps below are deliberately tight (not 45%/65%).
-    let div = movestogo
-        .unwrap_or_else(|| 50u64.saturating_sub((pos.fullmove_number as u64).min(28)).max(22))
-        .max(1);
-    let (safe_opt_cap, safe_max_cap, max_mult) = if usable < 1500 {
-        let so = (usable * 35 / 100).max(1);
-        let sm = (usable * 50 / 100).max(so);
-        (so, sm, 2u64)
-    } else {
-        let so = (usable * 40 / 100).max(1);
-        let sm = (usable * 55 / 100).max(so);
-        (so, sm, 2u64)
-    };
+    // Reverted to the v02e pacing (flat 30 moves-to-go, 35%/50% caps, 2x max multiplier).
+    // Measured 2027-01-01: the widening 49->22 divisor + 40%/55% caps (`v03b`..`v03d`) reached a
+    // LOWER depth per move than v02e in 15+0.15 games (17.30 vs 17.81 early, 16.79 vs 17.02 late)
+    // even though it left more clock on the board; v02e's flat pacing converts better.
+    let div = movestogo.unwrap_or(30).max(1);
+    let safe_opt_cap = (usable * 35 / 100).max(1);
+    let safe_max_cap = (usable * 50 / 100).max(safe_opt_cap);
+    let max_mult = 2u64;
     let opt = (usable / div)
         .saturating_add((inc * 3) / 4)
         .min(safe_opt_cap)

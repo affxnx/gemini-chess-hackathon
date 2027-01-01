@@ -1073,26 +1073,34 @@ impl DeepNet<1024, 10> {
                 }
             }
 
-            // 2. Sparse NNZ-skipped L1: 1024 u8 -> 16 i32 using AVX2 vpmaddubsw + vpmaddwd.
+            // 2. L1: 1024 u8 -> 16 i32 using AVX2 vpmaddubsw + vpmaddwd.
+            // Branchless, 2x unrolled, 4 independent accumulators: a `if v32 == 0 { continue }`
+            // skip here costs ~15-20 cycles of misprediction per block on real (sparse) input,
+            // which measured 544 ns/eval vs ~200 ns branchless.
             let ones = _mm256_set1_epi16(1);
             let mut acc0 = _mm256_setzero_si256();
             let mut acc1 = _mm256_setzero_si256();
+            let mut acc2 = _mm256_setzero_si256();
+            let mut acc3 = _mm256_setzero_si256();
             let w_base = self.l1w_packed.0.as_ptr().add(out_bucket * 256 * 64);
             let p_u32 = p.0.as_ptr() as *const u32;
-            for blk in 0..256 {
-                let v32 = *p_u32.add(blk);
-                if v32 == 0 {
-                    continue;
-                }
-                let in_vec = _mm256_set1_epi32(v32 as i32);
-                let w_ptr = w_base.add(blk * 64);
-                let w0 = _mm256_load_si256(w_ptr as *const __m256i);
-                let w1 = _mm256_load_si256(w_ptr.add(32) as *const __m256i);
-                let m0 = _mm256_maddubs_epi16(in_vec, w0);
-                let m1 = _mm256_maddubs_epi16(in_vec, w1);
-                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(m0, ones));
-                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(m1, ones));
+            let mut blk = 0usize;
+            while blk < 256 {
+                let v0 = _mm256_set1_epi32(*p_u32.add(blk) as i32);
+                let v1 = _mm256_set1_epi32(*p_u32.add(blk + 1) as i32);
+                let w = w_base.add(blk * 64);
+                let a0 = _mm256_load_si256(w as *const __m256i);
+                let a1 = _mm256_load_si256(w.add(32) as *const __m256i);
+                let b0 = _mm256_load_si256(w.add(64) as *const __m256i);
+                let b1 = _mm256_load_si256(w.add(96) as *const __m256i);
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(v0, a0), ones));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(v0, a1), ones));
+                acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(v1, b0), ones));
+                acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(v1, b1), ones));
+                blk += 2;
             }
+            acc0 = _mm256_add_epi32(acc0, acc2);
+            acc1 = _mm256_add_epi32(acc1, acc3);
 
             // 3. Dequantize & SCReLU L1 -> hl2[16].
             let dq = _mm256_set1_ps(L1_DEQUANT);
@@ -1798,8 +1806,13 @@ impl NnueEvalState {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn evaluate(&mut self, pos: &Position, ply: usize, is_pv: bool) -> i32 {
+        // Fast exit for the no-network configuration (pre-NNUE PST bootstrap):
+        // one predictable branch, keeps `eval::evaluate` inlinable in the hot search loop.
+        if self.bundle.big.is_none() && self.bundle.fast.is_none() {
+            return crate::eval::evaluate(pos);
+        }
         // Dual-Net routing (`DualNetThreshold > 0` with BOTH nets loaded):
         //   PV nodes      -> BigNet  (accuracy where moves are actually chosen)
         //   non-PV nodes  -> FastNet (L2-resident, ~1.9 MNPS vs ~0.4 MNPS for Deep4L)
@@ -2169,5 +2182,52 @@ mod tests {
         let s_hmc = scale_nnue_eval(&eg_hmc, 200);
         assert!(s_sp > s_eg, "middlegame should retain more eval than low-material endgame");
         assert!(s_eg > s_hmc, "high halfmove clock should decay eval toward 0");
+    }
+
+    /// Per-node inference cost microbenchmark (run with `--ignored --nocapture`).
+    /// Models the real search pattern: one incremental accumulator update + one eval per node.
+    #[test]
+    #[ignore]
+    fn bench_eval_ns_per_node() {
+        use std::time::Instant;
+        crate::init();
+        let pos =
+            Position::from_fen("r2q1rk1/1pp1bppp/p1np1n2/4p3/2B1P1b1/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 2 8")
+                .unwrap();
+        let mut list = MoveList::new();
+        generate_legal(&pos, &mut list);
+        // quiet, non-king moves so the Finny refresh path is not triggered
+        let mvs: Vec<Move> = (0..list.len())
+            .map(|i| list.get(i))
+            .filter(|m| !m.is_capture() && !m.is_promotion() && pos.piece_at(m.from()).piece_type() != PieceType::King)
+            .collect();
+        assert!(!mvs.is_empty());
+
+        let deep = BigNet::Deep4L(DeepBigNet::from_bytes(make_synthetic_deep4l_weights(0x7777)).unwrap());
+        let big = BigNet::Pairwise1L(BigPairwiseNet::from_bytes(make_synthetic_weights::<1024, 10>(0x1111)).unwrap());
+        let fast = FastNet::from_bytes(make_synthetic_weights::<128, 1>(0x2222)).unwrap();
+
+        let cases: Vec<(&str, NnueBundle)> = vec![
+            ("pst", NnueBundle::none()),
+            ("fast128", NnueBundle { big: None, fast: Some(std::sync::Arc::new(fast)), dual_threshold: 0 }),
+            ("pairwise1024", NnueBundle { big: Some(std::sync::Arc::new(big)), fast: None, dual_threshold: 0 }),
+            ("deep4l1024", NnueBundle { big: Some(std::sync::Arc::new(deep)), fast: None, dual_threshold: 0 }),
+        ];
+
+        for (name, bundle) in cases {
+            let mut st = NnueEvalState::new(bundle, 140);
+            st.reset_root();
+            let _ = st.evaluate(&pos, 0, true);
+            let n = 200_000usize;
+            let t0 = Instant::now();
+            let mut acc = 0i64;
+            for i in 0..n {
+                let mv = mvs[i % mvs.len()];
+                st.push_move(0, &pos, mv);
+                acc = acc.wrapping_add(st.evaluate(&pos, 1, false) as i64);
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / n as f64;
+            println!("{name:14} {ns:8.1} ns/eval   ({:.2} M eval/s)   checksum={acc}", 1000.0 / ns);
+        }
     }
 }
