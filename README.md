@@ -21,6 +21,17 @@ A brand-new, clean-room chess engine written in Rust from scratch for the **"Bui
 - `crates/engine/src/syzygy.rs`: pure-Rust WDL behind the optional `syzygy` feature (`pyrrhic-rs 0.2.0`), enabled in `uci`, excluded from the WASM build.
 - `trainer/`: Bullet CUDA trainers (`train_fast.rs`, `train_big.rs`, `train_big_deep.rs`), `verify_weights.py`, and the 1-click `trainer/colab_train_nnue.ipynb` for Colab Pro A100.
 
+### Loading the trained weights (v1, 2027-01-01)
+`weights/` is gitignored; the trained nets are `nnue_big_deep.bin` (`15,880,768 B`) and `nnue_fast.bin` (`198,976 B`),
+both bit-verified against `crates/engine/src/nnue.rs` by `trainer/verify_weights.py`.
+
+```
+setoption name EvalFile value weights\nnue_big_deep.bin     # Deep4L 1024 hidden - the strength net
+```
+Measured on the A100 run: `Deep4L` is `+544.69 Elo` over the PST at equal nodes; `FastNet` is only `+52.51`
+and Dual-Net routing (`DualNetThreshold > 0`) *loses* ~200 Elo because non-PV evaluations drive most pruning
+decisions. Keep `DualNetThreshold = 0` and load only `EvalFile`.
+
 ## Gemini API Runtime Architecture (Phase 5)
 No LLM calls ever happen inside the alpha-beta search loop. The Rust engine stays 100% pure local compute and is exposed as structured tools (`analyze_multipv`, `verify_line`, `compare_moves`, `detect_tactics`, `audit_game`) to the server-side backend holding `GEMINI_API_KEY`:
 - **Primary Reasoning & Tool-Calling Agent:** `gemini-helium` (Interactions API)

@@ -17,8 +17,9 @@ cargo build --release --target x86_64-pc-windows-msvc -p uci 2>&1 | Select-Objec
 Pop-Location
 Copy-Item (Join-Path $Repo "target\x86_64-pc-windows-msvc\release\uci.exe") (Join-Path $Bench "uci_pgogen.exe") -Force
 
-Write-Host "=== 2. profile workload ==="
+Write-Host "=== 2. profile workload (Deep4L NNUE loaded) ==="
 $eng = Join-Path $Bench "uci_pgogen.exe"
+$evalPath = Join-Path $Repo "weights\nnue_big_deep.bin"
 $workload = @(
     @{ fen = "startpos"; ms = 2500 },
     @{ fen = "fen r2q1rk1/1pp1bppp/p1np1n2/4p3/2B1P1b1/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 2 8"; ms = 2500 },
@@ -29,7 +30,7 @@ $runIdx = 0
 foreach ($w in $workload) {
     $runIdx++
     $env:LLVM_PROFILE_FILE = (Join-Path $DataDir "run${runIdx}_%p.profraw")
-    $input = "uci`nsetoption name Hash value 64`nsetoption name Threads value 1`nisready`nucinewgame`nposition $($w.fen)`ngo infinite`n"
+    $input = "uci`nsetoption name Hash value 64`nsetoption name Threads value 1`nsetoption name EvalFile value $evalPath`nisready`nucinewgame`nposition $($w.fen)`ngo infinite`n"
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $eng
     $psi.UseShellExecute = $false
@@ -60,7 +61,7 @@ $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.CreateNoWindow = $true
 $p = [System.Diagnostics.Process]::Start($psi)
-$p.StandardInput.Write("uci`nsetoption name Hash value 64`nsetoption name Threads value 1`nsetoption name MultiPV value 3`nisready`nucinewgame`nposition startpos`ngo depth 14`n")
+$p.StandardInput.Write("uci`nsetoption name Hash value 64`nsetoption name Threads value 1`nsetoption name EvalFile value $evalPath`nsetoption name MultiPV value 3`nisready`nucinewgame`nposition startpos`ngo depth 14`n")
 $p.StandardInput.Flush()
 while ($true) { $l = $p.StandardOutput.ReadLine(); if ($null -eq $l -or $l -like "bestmove*") { break } }
 $p.StandardInput.WriteLine("quit"); $p.StandardInput.Flush()

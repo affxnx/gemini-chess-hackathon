@@ -16,11 +16,21 @@ Every step below is gated on measured numbers, not adjectives.
 
 ### Targets (in order, each measurable)
 - **T1 — `Deep4L` v1 NNUE loaded** (Colab Pro A100, 4 S2 shards ≈ 2.2B positions): equal-node `50K` vs `v02e` PST **≥ +300 Elo**; `go infinite` 5s 3T startpos **≥ D28** (v03b was D26).
-- **T2 — node efficiency at depth**: close "nodes to depth 20" from **5.0x → ≤ 3.0x** of SF19 via eval + search selectivity (endgame ratio is the worst at 14.9x).
+  - **MET (strength)**: `+544.69 ± 381.51` Elo at 50K nodes (56W/1L/3D), `LOS 100%`. Infinite-depth target not yet re-measured with the net.
+- **T2 — node efficiency at depth**: close "nodes to depth 20" from **5.0x → ≤ 3.0x** of SF19 via eval + search selectivity.
+  - **OPEN**: with Deep4L the *depth* gap inverted the other way (SF 23.5 vs ours 13.5 at `15+0.15`); the NNUE eval
+    magnitudes are 3–6x the PST's so every cp-calibrated pruning margin is now mis-scaled (`EXPERIMENT_LOG.md` 019c).
 - **T3 — real games**: beat SF19 head-to-head at `15+0.15` (40g+) or lose by < 50 Elo; then `60+0.6` (LTC) LLR > 0.
+  - **NOT MET**: `v03f + Deep4L` vs SF19 `15+0.15` = **1W / 36L / 3D = 6.25%, −470.44 Elo**; equal-node 50K = 0W/58L/2D (−708).
+    Our ~1.5x NPS edge recovers ~240 Elo of the node gap, so **eval + search selectivity is the deficit**.
 - **T4 — infinite mode**: reach **D35+ within 120 s** on 3T (`go infinite`) and match SF19's depth on the same clock.
+  - Baseline (PST, 3T): **D31 / seldepth 53** in 120 s (`444.7M` nodes, `4.26 MNPS` average).
 - **T5 — PGO** Skylake binary: ≥ +5% NPS at equal depth, `C:` free disk ≥ 11 GiB maintained.
+  - Measured `+4.7%` NPS on a PST-profile build, `+1.5%` on the NNUE-profile build (under load).
 - **T6 — self-play v2/v3**: `datagen` at 15K–40K nodes/move with `canon_key_4way`, retrain, re-run T1–T4 with no regression.
+  - Planned as the `trainer/colab_train_v2.ipynb` run (8 shards, 800 SB, WDL 0.75). Local datagen volume is negligible
+    vs the 2.2B-position dataset (2 000 games at 20K nodes/move ≈ 160M nodes ≈ 1 minute of A100 training), so v2 is
+    a dataset/superbatch scale-up rather than a self-play run.
 
 ## Phase 1 — Clean-Room Repo, Board, MoveGen, TT, Strict UCI & WASM SIMD128
 - [x] Initialize clean-room Cargo workspace (`engine`, `uci`, `engine-wasm`), `.gitignore`, `.env.example`, docs

@@ -103,7 +103,7 @@ def main():
 
     names = list(PARAMS)
     A = 10.0
-    a = 40.0
+    a = 260.0
     c = 30.0
     alpha = 0.602
     gamma = 0.101
