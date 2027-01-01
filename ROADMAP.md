@@ -1,5 +1,27 @@
 # Engineering Roadmap
 
+## North Star — Talos, defeat Stockfish 19
+
+Measured opponent (this machine, `stockfish19-turbo.exe`, 2027-01-01):
+
+| Metric | Stockfish 19 turbo | Our engine | Gap |
+|---|---|---|---|
+| NPS 1T (startpos D20) | `0.49 MNPS` | `2.1–2.5 MNPS` | **we are ~4–5x faster per core** |
+| NPS 3T (startpos D20) | `1.47 MNPS` | `5.2–7.3 MNPS` (v03b) | **we are ~3.5–5x faster** |
+| Nodes to depth 20 (6 pos, 1T, 64 MB) | `3,805,888` | `19,023,500` (v03c) | **5.0x more nodes** (startpos 2.9x, endgame 14.9x) |
+| Nodes to depth 20 (startpos) | `561,898` | `1,625,204` | 2.9x |
+
+Strategy: NPS is already won. The gap is **elo per node** (eval accuracy + search selectivity).
+Every step below is gated on measured numbers, not adjectives.
+
+### Targets (in order, each measurable)
+- **T1 — `Deep4L` v1 NNUE loaded** (Colab Pro A100, 4 S2 shards ≈ 2.2B positions): equal-node `50K` vs `v02e` PST **≥ +300 Elo**; `go infinite` 5s 3T startpos **≥ D28** (v03b was D26).
+- **T2 — node efficiency at depth**: close "nodes to depth 20" from **5.0x → ≤ 3.0x** of SF19 via eval + search selectivity (endgame ratio is the worst at 14.9x).
+- **T3 — real games**: beat SF19 head-to-head at `15+0.15` (40g+) or lose by < 50 Elo; then `60+0.6` (LTC) LLR > 0.
+- **T4 — infinite mode**: reach **D35+ within 120 s** on 3T (`go infinite`) and match SF19's depth on the same clock.
+- **T5 — PGO** Skylake binary: ≥ +5% NPS at equal depth, `C:` free disk ≥ 11 GiB maintained.
+- **T6 — self-play v2/v3**: `datagen` at 15K–40K nodes/move with `canon_key_4way`, retrain, re-run T1–T4 with no regression.
+
 ## Phase 1 — Clean-Room Repo, Board, MoveGen, TT, Strict UCI & WASM SIMD128
 - [x] Initialize clean-room Cargo workspace (`engine`, `uci`, `engine-wasm`), `.gitignore`, `.env.example`, docs
 - [x] Implement `types`, `zobrist`, `attacks` (BMI2 `PEXT` + Magic Bitboards fallback), `board`, `movegen`
