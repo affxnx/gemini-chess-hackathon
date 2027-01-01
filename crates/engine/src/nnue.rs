@@ -1721,13 +1721,28 @@ impl BigNet {
 }
 
 /// Shared read-only Dual-Net handle cloned cheaply across all Lazy SMP threads.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NnueBundle {
     pub big: Option<Arc<BigNet>>,
     pub fast: Option<Arc<FastNet>>,
     /// When BOTH `big` and `fast` are loaded and `dual_threshold > 0`, non-PV nodes
     /// return `fast_eval` directly whenever `fast_eval.abs() > dual_threshold`.
     pub dual_threshold: i32,
+    /// Permille scale applied to the final eval (1000 = unchanged). The v1 Deep4L evals are
+    /// ~3-6x the magnitude of the old PST eval, so the cp-calibrated pruning margins
+    /// (RFP / futility / NMP / aspiration) can be re-scaled without a rebuild.
+    pub eval_scale: i32,
+}
+
+impl Default for NnueBundle {
+    fn default() -> Self {
+        Self {
+            big: None,
+            fast: None,
+            dual_threshold: 0,
+            eval_scale: 1000,
+        }
+    }
 }
 
 impl NnueBundle {
@@ -1819,16 +1834,26 @@ impl NnueEvalState {
         // The BigNet accumulator is only synced on PV nodes: `AccStack::ensure_synced`
         // walks back to the nearest synced ancestor and replays the recorded DirtyMoves,
         // so skipping non-PV evaluations is correct and keeps the fast path cheap.
-        if self.bundle.dual_threshold > 0 && !is_pv && self.bundle.big.is_some() {
-            if let (Some(fast), Some(fast_st)) = (self.bundle.fast.as_ref(), self.fast_stack.as_mut()) {
-                return scale_nnue_eval(pos, fast_st.evaluate(fast, pos, ply));
+        let raw_ev = if self.bundle.dual_threshold > 0 && !is_pv && self.bundle.big.is_some() {
+            match (self.bundle.fast.as_ref(), self.fast_stack.as_mut()) {
+                (Some(fast), Some(fast_st)) => Some(fast_st.evaluate(fast, pos, ply)),
+                _ => None,
             }
+        } else {
+            None
+        };
+        if let Some(ev) = raw_ev {
+            return (scale_nnue_eval(pos, ev) * self.bundle.eval_scale) / 1000;
         }
         if let (Some(big), Some(big_st)) = (self.bundle.big.as_ref(), self.big_stack.as_mut()) {
-            return scale_nnue_eval(pos, big.evaluate_stack(big_st, pos, ply));
+            return (scale_nnue_eval(pos, big.evaluate_stack(big_st, pos, ply))
+                * self.bundle.eval_scale)
+                / 1000;
         }
         if let (Some(fast), Some(fast_st)) = (self.bundle.fast.as_ref(), self.fast_stack.as_mut()) {
-            return scale_nnue_eval(pos, fast_st.evaluate(fast, pos, ply));
+            return (scale_nnue_eval(pos, fast_st.evaluate(fast, pos, ply))
+                * self.bundle.eval_scale)
+                / 1000;
         }
         crate::eval::evaluate(pos)
     }

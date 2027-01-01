@@ -533,6 +533,7 @@ fn main() {
                     "option name DualNetThreshold type spin default {DEFAULT_DUAL_NET_THRESHOLD} min 0 max 2000"
                 );
                 println!("option name SyzygyPath type string default <empty>");
+                println!("option name EvalScale type spin default 1000 min 100 max 2000");
                 println!(
                     "option name IdleDecommitSec type spin default {DEFAULT_IDLE_DECOMMIT_SEC} min 0 max 3600"
                 );
@@ -709,6 +710,15 @@ fn main() {
                     "tuneasp" => {
                         if let Ok(v) = val.parse::<i32>() {
                             opts.tune.asp = v.clamp(4, 200);
+                        }
+                    }
+                    "evalscale" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            let clamped = v.clamp(100, 2000);
+                            nnue_bundle.eval_scale = clamped;
+                            pool.set_nnue(nnue_bundle.clone());
+                            println!("info string nnue {}", nnue_bundle.summary());
+                            let _ = io::stdout().flush();
                         }
                     }
                     "syzygypath" => {
