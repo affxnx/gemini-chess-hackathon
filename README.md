@@ -16,6 +16,7 @@ A brand-new, clean-room chess engine written in Rust from scratch for the **"Bui
   - **`BigNet::Deep4L`** = `DeepNet<1024, 10>` — `15,880,736 B` raw (`15.15 MiB`): `768x10hm -> 1024 Pairwise -> 16 (i8, sparse NNZ) -> 32 (f32 SCReLU) -> 1 (x8)`.
   - **`BigNet::Pairwise1L`** = `PairwiseNet<1024, 10>` — `15,747,088 B` (`15.02 MiB`).
 - Native weights load via Win32 `MapViewOfFile`: `L0` stays zero-copy in the mapping, only the `148 KiB` `Deep4L` head is repacked at load.
+- Dual-Net routing (`DualNetThreshold > 0` with both `EvalFile` and `FastEvalFile` set): non-PV nodes evaluate with the L2-resident `FastNet`, PV nodes with the `BigNet`. The big accumulator is only synced on PV nodes (`AccStack::ensure_synced` replays the recorded `DirtyMove`s from the nearest synced ancestor), so the fast path never pays for the big net.
 - `crates/engine/src/datagen.rs`: 4-way reflection-safe canonical dedup (`canon_key_4way`) + exact 32-byte `bulletformat::ChessBoard` writer via `uci.exe datagen --out ... --games ... --nodes ... --threads ...`.
 - `crates/engine/src/syzygy.rs`: pure-Rust WDL behind the optional `syzygy` feature (`pyrrhic-rs 0.2.0`), enabled in `uci`, excluded from the WASM build.
 - `trainer/`: Bullet CUDA trainers (`train_fast.rs`, `train_big.rs`, `train_big_deep.rs`), `verify_weights.py`, and the 1-click `trainer/colab_train_nnue.ipynb` for Colab Pro A100.

@@ -2,7 +2,7 @@ param(
     [string]$Tag = "v03c_pgo",
     [string]$DataDir = "C:\Users\Affan\Documents\Hackathon\bench_logs\pgo_data"
 )
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $Repo = "C:\Users\Affan\Documents\Hackathon"
 $ProfData = "C:\Program Files\LLVM\bin\llvm-profdata.exe"
 $Bench = Join-Path $Repo "bench_logs"
@@ -25,7 +25,10 @@ $workload = @(
     @{ fen = "fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"; ms = 2000 },
     @{ fen = "fen 8/2p2pk1/1p2p1p1/3pP2p/3P3P/2P2KP1/8/8 w - - 0 40"; ms = 1500 }
 )
+$runIdx = 0
 foreach ($w in $workload) {
+    $runIdx++
+    $env:LLVM_PROFILE_FILE = (Join-Path $DataDir "run${runIdx}_%p.profraw")
     $input = "uci`nsetoption name Hash value 64`nsetoption name Threads value 1`nisready`nucinewgame`nposition $($w.fen)`ngo infinite`n"
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $eng
@@ -48,6 +51,7 @@ foreach ($w in $workload) {
     $p.Dispose()
 }
 # also a depth run (exercises aspiration / PV / TT paths)
+$env:LLVM_PROFILE_FILE = (Join-Path $DataDir "run_depth_%p.profraw")
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $eng
 $psi.UseShellExecute = $false
