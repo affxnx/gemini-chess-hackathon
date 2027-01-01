@@ -2234,9 +2234,9 @@ mod tests {
 
         let cases: Vec<(&str, NnueBundle)> = vec![
             ("pst", NnueBundle::none()),
-            ("fast128", NnueBundle { big: None, fast: Some(std::sync::Arc::new(fast)), dual_threshold: 0 }),
-            ("pairwise1024", NnueBundle { big: Some(std::sync::Arc::new(big)), fast: None, dual_threshold: 0 }),
-            ("deep4l1024", NnueBundle { big: Some(std::sync::Arc::new(deep)), fast: None, dual_threshold: 0 }),
+            ("fast128", NnueBundle { big: None, fast: Some(std::sync::Arc::new(fast)), dual_threshold: 0, eval_scale: 1000 }),
+            ("pairwise1024", NnueBundle { big: Some(std::sync::Arc::new(big)), fast: None, dual_threshold: 0, eval_scale: 1000 }),
+            ("deep4l1024", NnueBundle { big: Some(std::sync::Arc::new(deep)), fast: None, dual_threshold: 0, eval_scale: 1000 }),
         ];
 
         for (name, bundle) in cases {
