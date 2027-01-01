@@ -421,7 +421,37 @@ fn handle_datagen_cli(args: &[String]) {
     }
 }
 
+/// Persist any panic to `panic.log` (cwd) before the process aborts.
+/// A crash in a match is otherwise invisible: `panic = "abort"` kills the
+/// process and fastchess only reports "disconnects".
+fn install_crash_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write as _;
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic payload".to_string());
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "?".to_string());
+        let line = format!("PANIC at {loc}: {payload}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("panic.log")
+        {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }));
+}
+
 fn main() {
+    install_crash_hook();
     let _ = win32_mem::set_below_normal_priority();
     engine::init();
 
