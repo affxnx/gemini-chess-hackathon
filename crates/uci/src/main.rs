@@ -113,6 +113,7 @@ struct UciOptions {
     auto_stop_stability: u8,
     move_overhead_ms: u64,
     tune: engine::TuneParams,
+    bench_stats: bool,
 }
 
 impl Default for UciOptions {
@@ -129,6 +130,7 @@ impl Default for UciOptions {
             auto_stop_stability: DEFAULT_AUTO_STOP_STABILITY,
             move_overhead_ms: DEFAULT_MOVE_OVERHEAD_MS,
             tune: engine::TuneParams::default(),
+            bench_stats: false,
         }
     }
 }
@@ -260,6 +262,7 @@ fn parse_go_limits(
     }
 
     limits.tune = opts.tune;
+    limits.bench_stats = opts.bench_stats;
 
     if !limits.infinite {
         if let Some(mt) = movetime {
@@ -569,6 +572,7 @@ fn main() {
                 println!("option name TuneSeeNoisy type spin default {} min 0 max 80", d.see_noisy);
                 println!("option name TuneLmrScale type spin default {} min 512 max 1536", d.lmr_scale);
                 println!("option name TuneAsp type spin default {} min 4 max 200", d.asp);
+                println!("option name BenchStats type check default false");
                 println!(
                     "info string backend {} nnue_simd {} {}",
                     attacks::backend_name(),
@@ -777,6 +781,9 @@ fn main() {
                             opts.auto_stop_stability = s.min(100);
                         }
                     }
+                    "benchstats" => {
+                        opts.bench_stats = val == "true" || val == "1";
+                    }
                     "move overhead" => {
                         if let Ok(m) = val.parse::<u64>() {
                             opts.move_overhead_ms = m.min(5000);
@@ -839,6 +846,9 @@ fn main() {
                             for line in &winner.lines {
                                 let _ = writeln!(out, "{}", line.format_uci());
                             }
+                        }
+                        if let Some(b) = &winner.bench_line {
+                            let _ = writeln!(out, "info string {b}");
                         }
                         let _ = writeln!(out, "bestmove {}", winner.best_move.to_uci());
                         let _ = out.flush();

@@ -81,6 +81,189 @@ impl Default for TuneParams {
     }
 }
 
+/// Per-`go` node-accounting counters, enabled by `SearchLimits::bench_stats`
+/// (UCI option `BenchStats`, default false). All counters are deterministic at 1T and cost
+/// one predicted branch per site when disabled. Printed once before `bestmove`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BenchStats {
+    // node share
+    pub nodes_main: u64,
+    pub nodes_qs: u64,
+    pub nodes_qs_in_check: u64,
+    // where the nodes went (attributed by subtraction around the call)
+    pub nodes_se: u64,
+    pub nodes_probcut: u64,
+    pub nodes_nmp: u64,
+    pub nodes_nmp_verify: u64,
+    pub nodes_lmr_re: u64,
+    pub nodes_pv_re: u64,
+    pub nodes_root_asp_re: u64,
+    pub nodes_root_tail: u64,
+    pub node_by_move_idx: [u64; 16],
+    // tree shape
+    pub pv_nodes: u64,
+    pub cut_nodes: u64,
+    pub cutoffs: u64,
+    pub cutoffs_first_move: u64,
+    pub cutoff_move_idx_sum: u64,
+    pub moves_searched_sum: u64,
+    pub fail_lows: u64,
+    pub exacts: u64,
+    // LMR
+    pub lmr_moves: u64,
+    pub lmr_r_sum: u64,
+    pub lmr_by_r: [u64; 16],
+    pub lmr_researches: u64,
+    pub pv_researches: u64,
+    // pruning fire counts
+    pub prune_rfp: u64,
+    pub prune_razor: u64,
+    pub prune_nmp: u64,
+    pub prune_probcut: u64,
+    pub prune_lmp: u64,
+    pub prune_fut: u64,
+    pub prune_hist: u64,
+    pub prune_see_quiet: u64,
+    pub prune_see_noisy: u64,
+    pub qs_delta_prune: u64,
+    pub qs_standpat_cut: u64,
+    // singular extension
+    pub se_fires: u64,
+    pub se_ext: [u64; 4],
+    pub se_neg_ext: u64,
+    pub se_multicut: u64,
+    // TT
+    pub tt_probes: u64,
+    pub tt_hits: u64,
+    pub tt_cutoffs: u64,
+    // eval magnitude (states every margin as a multiple of the eval distribution)
+    pub eval_count: u64,
+    pub eval_abs_sum: u64,
+    pub eval_abs_max: i32,
+    // root
+    pub root_asp_researches: u64,
+    pub root_asp_fail_high: u64,
+    pub root_asp_fail_low: u64,
+}
+
+impl BenchStats {
+    pub fn report(&self, depth: u8, aspire: i32) -> String {
+        let tot = (self.nodes_main + self.nodes_qs).max(1);
+        let main = self.nodes_main.max(1);
+        let pct = |n: u64| 100.0 * n as f64 / tot as f64;
+        let mean = |s: u64, c: u64| if c == 0 { 0.0 } else { s as f64 / c as f64 };
+        let mut f: Vec<(&str, String)> = Vec::new();
+        f.push(("depth", depth.to_string()));
+        f.push(("nodes", tot.to_string()));
+        f.push(("main", self.nodes_main.to_string()));
+        f.push(("qs", self.nodes_qs.to_string()));
+        f.push(("qfrac_pct", format!("{:.1}", pct(self.nodes_qs))));
+        f.push(("qs_incheck_pct", format!("{:.1}", pct(self.nodes_qs_in_check))));
+        f.push(("se_pct", format!("{:.1}", pct(self.nodes_se))));
+        f.push(("pc_pct", format!("{:.1}", pct(self.nodes_probcut))));
+        f.push(("nmp_pct", format!("{:.2}", pct(self.nodes_nmp + self.nodes_nmp_verify))));
+        f.push(("lmr_re_pct", format!("{:.1}", pct(self.nodes_lmr_re))));
+        f.push(("pv_re_pct", format!("{:.1}", pct(self.nodes_pv_re))));
+        f.push((
+            "cutoff_rate_pct",
+            format!("{:.1}", 100.0 * self.cutoffs as f64 / main as f64),
+        ));
+        f.push((
+            "first_move_cut_pct",
+            format!("{:.1}", 100.0 * self.cutoffs_first_move as f64 / self.cutoffs.max(1) as f64),
+        ));
+        f.push((
+            "mean_cutoff_idx",
+            format!("{:.2}", mean(self.cutoff_move_idx_sum, self.cutoffs)),
+        ));
+        f.push((
+            "mean_moves_per_node",
+            format!("{:.2}", mean(self.moves_searched_sum, main)),
+        ));
+        f.push((
+            "fail_low_pct",
+            format!("{:.1}", 100.0 * self.fail_lows as f64 / main as f64),
+        ));
+        f.push((
+            "pvs_re_per_cut",
+            format!("{:.2}", self.pv_researches as f64 / self.cutoffs.max(1) as f64),
+        ));
+        f.push(("lmr_per_node", format!("{:.2}", self.lmr_moves as f64 / main as f64)));
+        f.push(("lmr_avg_r", format!("{:.2}", mean(self.lmr_r_sum, self.lmr_moves))));
+        f.push((
+            "lmr_re_frac_pct",
+            format!("{:.1}", 100.0 * self.lmr_researches as f64 / self.lmr_moves.max(1) as f64),
+        ));
+        f.push((
+            "tt_hit_pct",
+            format!("{:.1}", 100.0 * self.tt_hits as f64 / self.tt_probes.max(1) as f64),
+        ));
+        f.push((
+            "tt_cut_pct",
+            format!("{:.1}", 100.0 * self.tt_cutoffs as f64 / self.tt_probes.max(1) as f64),
+        ));
+        f.push((
+            "ev_mean_abs",
+            format!("{:.1}", mean(self.eval_abs_sum, self.eval_count)),
+        ));
+        f.push(("ev_max_abs", self.eval_abs_max.to_string()));
+        f.push((
+            "root_asp_re",
+            format!("{}/{}/{}", self.root_asp_researches, self.root_asp_fail_high, self.root_asp_fail_low),
+        ));
+        f.push(("root_asp_pct", format!("{:.1}", pct(self.nodes_root_asp_re))));
+        f.push(("root_tail_pct", format!("{:.1}", pct(self.nodes_root_tail))));
+        f.push((
+            "prunes",
+            format!(
+                "rfp{} razor{} nmp{} pc{} lmp{} fut{} hist{} seeq{} seen{}",
+                self.prune_rfp,
+                self.prune_razor,
+                self.prune_nmp,
+                self.prune_probcut,
+                self.prune_lmp,
+                self.prune_fut,
+                self.prune_hist,
+                self.prune_see_quiet,
+                self.prune_see_noisy
+            ),
+        ));
+        f.push((
+            "qs_prunes",
+            format!("delta{} sp{}", self.qs_delta_prune, self.qs_standpat_cut),
+        ));
+        f.push((
+            "se",
+            format!(
+                "fires{} e0 {} e1 {} e2 {} e3 {} neg{} mc{}",
+                self.se_fires,
+                self.se_ext[0],
+                self.se_ext[1],
+                self.se_ext[2],
+                self.se_ext[3],
+                self.se_neg_ext,
+                self.se_multicut
+            ),
+        ));
+        f.push(("hist_r", {
+            let mut s = String::new();
+            for (r, c) in self.lmr_by_r.iter().enumerate() {
+                s.push_str(&format!("{r}:{c} "));
+            }
+            s
+        }));
+        f.push(("hist_nodes_by_move_idx", {
+            let mut s = String::new();
+            for (i, c) in self.node_by_move_idx.iter().enumerate() {
+                s.push_str(&format!("{i}:{c} "));
+            }
+            s
+        }));
+        f.push(("asp", aspire.to_string()));
+        f.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchLimits {
     pub infinite: bool,
@@ -92,6 +275,8 @@ pub struct SearchLimits {
     /// `0` disables stability auto-stop completely (strict infinite analysis).
     pub auto_stop_stability: u8,
     pub tune: TuneParams,
+    /// Collect `BenchStats` for this search and return the report in `SearchResult::bench_line`.
+    pub bench_stats: bool,
 }
 
 impl Default for SearchLimits {
@@ -105,6 +290,7 @@ impl Default for SearchLimits {
             multipv: 1,
             auto_stop_stability: 0,
             tune: TuneParams::default(),
+            bench_stats: false,
         }
     }
 }
@@ -168,6 +354,22 @@ pub struct SearchResult {
     pub nodes: u64,
     pub elapsed_ms: u64,
     pub lines: Vec<PvLine>,
+    /// `BenchStats::report(..)` when `SearchLimits::bench_stats` was set.
+    pub bench_line: Option<String>,
+}
+
+/// Increment a `BenchStats` counter when instrumentation is enabled (one predicted branch).
+macro_rules! stat {
+    ($s:expr, $f:ident) => {
+        if let Some(b) = $s.bench.as_deref_mut() {
+            b.$f += 1;
+        }
+    };
+    ($s:expr, $f:ident, $v:expr) => {
+        if let Some(b) = $s.bench.as_deref_mut() {
+            b.$f += $v as u64;
+        }
+    };
 }
 
 #[derive(Copy, Clone)]
@@ -215,6 +417,8 @@ pub struct Searcher<'a> {
     nmp_min_ply: i32,
     stack: [StackEntry; (MAX_PLY as usize) + 8],
     pv_table: [[Move; 64]; 64],
+    /// Node-accounting counters (None unless `SearchLimits::bench_stats`).
+    pub bench: Option<Box<BenchStats>>,
 }
 
 impl<'a> Searcher<'a> {
@@ -258,6 +462,7 @@ impl<'a> Searcher<'a> {
             nmp_min_ply: 0,
             stack: [StackEntry::EMPTY; (MAX_PLY as usize) + 8],
             pv_table: [[Move::NONE; 64]; 64],
+            bench: None,
         }
     }
 
@@ -289,6 +494,7 @@ impl<'a> Searcher<'a> {
             nmp_min_ply: 0,
             stack: [StackEntry::EMPTY; (MAX_PLY as usize) + 8],
             pv_table: [[Move::NONE; 64]; 64],
+            bench: None,
         }
     }
 
@@ -404,6 +610,11 @@ impl<'a> Searcher<'a> {
         if self.check_stop() {
             return 0;
         }
+        let in_check = pos.in_check();
+        stat!(self, nodes_qs);
+        if in_check {
+            stat!(self, nodes_qs_in_check);
+        }
         if ply as u8 > self.seldepth {
             self.seldepth = ply as u8;
         }
@@ -417,7 +628,6 @@ impl<'a> Searcher<'a> {
             return 0;
         }
 
-        let in_check = pos.in_check();
         let mut best_score = -SCORE_INF;
         let mut stand_pat = -SCORE_INF;
 
@@ -434,6 +644,7 @@ impl<'a> Searcher<'a> {
             }
             best_score = stand_pat;
             if stand_pat >= beta {
+                stat!(self, qs_standpat_cut);
                 return stand_pat;
             }
             if stand_pat > alpha {
@@ -449,6 +660,7 @@ impl<'a> Searcher<'a> {
         while let Some(mv) = picker.next(pos) {
             if !in_check && !mv.is_promotion() && stand_pat + 950 < alpha {
                 // Delta pruning: even capturing a queen cannot raise alpha.
+                stat!(self, qs_delta_prune);
                 continue;
             }
             self.nnue.push_move(ply, pos, mv);
@@ -492,6 +704,13 @@ impl<'a> Searcher<'a> {
         if self.check_stop() {
             return 0;
         }
+        stat!(self, nodes_main);
+        if IS_PV {
+            stat!(self, pv_nodes);
+        }
+        if cut_node {
+            stat!(self, cut_nodes);
+        }
         if ply as u8 > self.seldepth {
             self.seldepth = ply as u8;
         }
@@ -526,7 +745,9 @@ impl<'a> Searcher<'a> {
 
         if excluded.is_none() {
             tt_hit = self.tt.probe(pos.hash, ply as i32);
+            stat!(self, tt_probes);
             if let Some(entry) = tt_hit {
+                stat!(self, tt_hits);
                 tt_move = entry.best_move;
                 if !IS_PV && !ROOT && (entry.depth as i32) >= depth {
                     let cutoff = match entry.bound {
@@ -536,6 +757,7 @@ impl<'a> Searcher<'a> {
                         TTBound::None => false,
                     };
                     if cutoff {
+                        stat!(self, tt_cutoffs);
                         return entry.score;
                     }
                 }
@@ -606,6 +828,13 @@ impl<'a> Searcher<'a> {
                 None => self.nnue.evaluate(pos, ply, IS_PV),
             };
             let corr = self.hist.correct_eval(pos, raw, prev.prev1);
+            stat!(self, eval_count);
+            stat!(self, eval_abs_sum, corr.unsigned_abs());
+            if let Some(b) = self.bench.as_deref_mut() {
+                if corr.abs() > b.eval_abs_max {
+                    b.eval_abs_max = corr.abs();
+                }
+            }
             self.stack[ply].static_eval = corr;
             let mut refined = corr;
             if let Some(entry) = tt_hit {
@@ -634,6 +863,7 @@ impl<'a> Searcher<'a> {
                 && eval - self.tune.rfp * (depth - (improving as i32)).max(0) >= beta
                 && eval < SCORE_MATE_THRESHOLD
             {
+                stat!(self, prune_rfp);
                 return eval;
             }
 
@@ -644,6 +874,7 @@ impl<'a> Searcher<'a> {
                     return 0;
                 }
                 if q <= alpha {
+                    stat!(self, prune_razor);
                     return q;
                 }
             }
@@ -662,6 +893,7 @@ impl<'a> Searcher<'a> {
                 self.nnue.push_null(ply);
                 pos.make_null_move();
                 self.tt.prefetch(pos.hash);
+                let nmp_nodes_before = self.nodes;
                 let nmp_score = -self.negamax::<false, false>(
                     pos,
                     depth - 1 - r,
@@ -670,6 +902,7 @@ impl<'a> Searcher<'a> {
                     ply + 1,
                     !cut_node,
                 );
+                stat!(self, nodes_nmp, self.nodes - nmp_nodes_before);
                 pos.unmake_null_move();
                 if self.aborted {
                     return 0;
@@ -679,10 +912,12 @@ impl<'a> Searcher<'a> {
                         return beta;
                     }
                     if depth < 12 || self.nmp_min_ply > 0 {
+                        stat!(self, prune_nmp);
                         return nmp_score;
                     }
                     // Verification search to guard against deep Zugzwang blunders.
                     self.nmp_min_ply = (ply as i32) + ((depth - r) * 3) / 4;
+                    let verif_nodes_before = self.nodes;
                     let verif = self.negamax::<false, false>(
                         pos,
                         depth - r,
@@ -691,11 +926,13 @@ impl<'a> Searcher<'a> {
                         ply,
                         false,
                     );
+                    stat!(self, nodes_nmp_verify, self.nodes - verif_nodes_before);
                     self.nmp_min_ply = 0;
                     if self.aborted {
                         return 0;
                     }
                     if verif >= beta {
+                        stat!(self, prune_nmp);
                         return verif;
                     }
                 }
@@ -716,6 +953,7 @@ impl<'a> Searcher<'a> {
                         pc_scores[i].write(MovePicker::score_noisy(pos, &self.hist, pc_list.get(i)));
                     }
                     let n_pc = pc_list.len();
+                    let pc_nodes_before = self.nodes;
                     for i in 0..n_pc {
                         let mut best_i = i;
                         let mut bs = unsafe { pc_scores[i].assume_init() };
@@ -758,6 +996,8 @@ impl<'a> Searcher<'a> {
                             return 0;
                         }
                         if s >= pc_beta {
+                            stat!(self, prune_probcut);
+                            stat!(self, nodes_probcut, self.nodes - pc_nodes_before);
                             self.tt.store(
                                 pos.hash,
                                 pmv,
@@ -771,6 +1011,7 @@ impl<'a> Searcher<'a> {
                             return s;
                         }
                     }
+                    stat!(self, nodes_probcut, self.nodes - pc_nodes_before);
                 }
             }
         }
@@ -837,16 +1078,19 @@ impl<'a> Searcher<'a> {
                     // Late Move Pruning (LMP) — skip all remaining quiets immediately!
                     let lmp_limit = (3 + depth * depth) / (2 - (improving as i32));
                     if depth <= 6 && (moves_searched as i32) >= lmp_limit {
+                        stat!(self, prune_lmp);
                         picker.skip_remaining_quiets();
                         continue;
                     }
                     // Futility Pruning — skip all remaining quiets immediately!
                     if depth <= 7 && eval + self.tune.fut + self.tune.fut_depth * depth <= alpha {
+                        stat!(self, prune_fut);
                         picker.skip_remaining_quiets();
                         continue;
                     }
                     // History Pruning.
                     if depth <= 4 && !picked.is_priority_quiet && quiet_hist < -2048 * depth {
+                        stat!(self, prune_hist);
                         continue;
                     }
                 }
@@ -856,10 +1100,12 @@ impl<'a> Searcher<'a> {
                         if see_state != 1 {
                             let see_margin = -self.tune.see_noisy * depth * depth;
                             if !pos.see_ge(mv, see_margin) {
+                                stat!(self, prune_see_noisy);
                                 continue;
                             }
                         }
                     } else if !pos.see_ge(mv, -self.tune.see_quiet * depth) {
+                        stat!(self, prune_see_quiet);
                         continue;
                     }
                 }
@@ -898,6 +1144,8 @@ impl<'a> Searcher<'a> {
                         let s_depth = (depth - 1) / 2;
                         let saved_eval = self.stack[ply].static_eval;
                         self.stack[ply].excluded = mv;
+                        stat!(self, se_fires);
+                        let se_nodes_before = self.nodes;
                         let s_score = self.negamax::<false, false>(
                             pos,
                             s_depth,
@@ -906,6 +1154,7 @@ impl<'a> Searcher<'a> {
                             ply,
                             cut_node,
                         );
+                        stat!(self, nodes_se, self.nodes - se_nodes_before);
                         self.stack[ply].excluded = Move::NONE;
                         self.stack[ply].static_eval = saved_eval;
                         if self.aborted {
@@ -926,12 +1175,17 @@ impl<'a> Searcher<'a> {
                                 ext = 2;
                                 cur_double_exts += 1;
                             }
+                            if let Some(b) = self.bench.as_deref_mut() {
+                                b.se_ext[ext.min(3) as usize] += 1;
+                            }
                         } else if s_beta >= beta {
                             // Multi-Cut: alternative moves already beat beta!
+                            stat!(self, se_multicut);
                             return s_beta;
                         } else if entry.score >= beta || entry.score <= alpha {
                             // Negative Extension: TT move is non-singular and strongly bounded.
                             ext = -1;
+                            stat!(self, se_neg_ext);
                         }
                     }
                 }
@@ -949,6 +1203,7 @@ impl<'a> Searcher<'a> {
             moves_searched += 1;
             let new_depth = (depth - 1 + ext).max(0);
 
+            let attempt_nodes_before = self.nodes;
             let score = if moves_searched == 1 {
                 -self.negamax::<IS_PV, false>(pos, new_depth, -beta, -alpha, ply + 1, false)
             } else {
@@ -979,6 +1234,11 @@ impl<'a> Searcher<'a> {
                         r_1024 += self.tune.lmr_noisy;
                     }
                     r_ply = (r_1024 / 1024).clamp(0, (new_depth - 1).max(0));
+                    stat!(self, lmr_moves);
+                    stat!(self, lmr_r_sum, r_ply);
+                    if let Some(b) = self.bench.as_deref_mut() {
+                        b.lmr_by_r[(r_ply.min(15)) as usize] += 1;
+                    }
                 }
 
                 let mut s = -self.negamax::<false, false>(
@@ -994,6 +1254,7 @@ impl<'a> Searcher<'a> {
                     let do_deeper = s > best_score + 40 + 2 * new_depth;
                     let do_shallower = s < best_score + new_depth;
                     let re_depth = (new_depth + (do_deeper as i32) - (do_shallower as i32)).max(1);
+                    let lmr_re_before = self.nodes;
                     s = -self.negamax::<false, false>(
                         pos,
                         re_depth,
@@ -1002,12 +1263,21 @@ impl<'a> Searcher<'a> {
                         ply + 1,
                         !cut_node,
                     );
+                    stat!(self, lmr_researches);
+                    stat!(self, nodes_lmr_re, self.nodes - lmr_re_before);
                 }
                 if IS_PV && s > alpha && s < beta && !self.aborted {
+                    let pv_re_before = self.nodes;
                     s = -self.negamax::<true, false>(pos, new_depth, -beta, -alpha, ply + 1, false);
+                    stat!(self, pv_researches);
+                    stat!(self, nodes_pv_re, self.nodes - pv_re_before);
                 }
                 s
             };
+            if let Some(b) = self.bench.as_deref_mut() {
+                b.node_by_move_idx[(moves_searched.min(15)) as usize] +=
+                    self.nodes - attempt_nodes_before;
+            }
             pos.unmake_move(mv);
             if self.aborted {
                 return 0;
@@ -1032,6 +1302,11 @@ impl<'a> Searcher<'a> {
                         self.stack[ply].pv_len = copy_len + 1;
                     }
                     if alpha >= beta {
+                        stat!(self, cutoffs);
+                        stat!(self, cutoff_move_idx_sum, moves_searched);
+                        if moves_searched == 1 {
+                            stat!(self, cutoffs_first_move);
+                        }
                         let bonus = history_bonus(depth);
                         if !is_noisy {
                             let threats = picker.enemy_threats(pos);
@@ -1086,6 +1361,7 @@ impl<'a> Searcher<'a> {
             }
         }
 
+        stat!(self, moves_searched_sum, moves_searched);
         if legal_moves == 0 {
             return if !excluded.is_none() {
                 alpha
@@ -1114,6 +1390,13 @@ impl<'a> Searcher<'a> {
             } else {
                 TTBound::Exact
             };
+            if !clamped_lower && !clamped_upper {
+                if bound == TTBound::Exact {
+                    stat!(self, exacts);
+                } else if bound == TTBound::Upper {
+                    stat!(self, fail_lows);
+                }
+            }
             self.tt.store(
                 pos.hash,
                 best_move,
@@ -1155,6 +1438,11 @@ impl<'a> Searcher<'a> {
         self.seldepth = 0;
         self.aborted = false;
         self.nmp_min_ply = 0;
+        self.bench = if limits.bench_stats {
+            Some(Box::new(BenchStats::default()))
+        } else {
+            None
+        };
         self.start = Clock::now();
         self.max_nodes = limits.max_nodes;
         self.tune = limits.tune;
@@ -1178,6 +1466,7 @@ impl<'a> Searcher<'a> {
                 nodes: 0,
                 elapsed_ms: 0,
                 lines: Vec::new(),
+                bench_line: None,
             };
         }
 
@@ -1322,7 +1611,13 @@ impl<'a> Searcher<'a> {
 
                     let mut final_sc = -SCORE_INF;
                     let mut final_pv = vec![mv];
+                    let mut asp_attempts = 0u32;
                     loop {
+                        asp_attempts += 1;
+                        if asp_attempts > 1 {
+                            stat!(self, root_asp_researches);
+                        }
+                        let asp_nodes_before = self.nodes;
                         self.nnue.push_move(0, pos, mv);
                         pos.make_move(mv);
                         let sc = -self.negamax::<true, false>(
@@ -1334,14 +1629,19 @@ impl<'a> Searcher<'a> {
                             false,
                         );
                         pos.unmake_move(mv);
+                        if asp_attempts > 1 {
+                            stat!(self, nodes_root_asp_re, self.nodes - asp_nodes_before);
+                        }
                         if self.aborted {
                             break;
                         }
                         if sc <= alpha && alpha > -SCORE_INF {
+                            stat!(self, root_asp_fail_low);
                             beta = (alpha + beta) / 2;
                             delta += delta / 2 + 5;
                             alpha = (sc - delta).max(-SCORE_INF);
                         } else if sc >= beta && beta < SCORE_INF {
+                            stat!(self, root_asp_fail_high);
                             delta += delta / 2 + 5;
                             beta = (sc + delta).min(SCORE_INF);
                         } else {
@@ -1427,6 +1727,9 @@ impl<'a> Searcher<'a> {
                 }
 
                 let spent = self.nodes - n_before;
+                if idx >= multipv {
+                    stat!(self, nodes_root_tail, spent);
+                }
                 root_moves[idx].score = score;
                 root_moves[idx].nodes = spent;
                 root_moves[idx].pv = pv;
@@ -1528,6 +1831,10 @@ impl<'a> Searcher<'a> {
             last_lines = vec![fallback];
         }
 
+        let bench_line = self
+            .bench
+            .as_deref()
+            .map(|b| b.report(completed_depth, self.tune.asp));
         SearchResult {
             best_move,
             completed_depth,
@@ -1535,6 +1842,7 @@ impl<'a> Searcher<'a> {
             nodes: self.nodes,
             elapsed_ms: self.start.elapsed_ms(),
             lines: last_lines,
+            bench_line,
         }
     }
 }
