@@ -1740,7 +1740,10 @@ impl Default for NnueBundle {
             big: None,
             fast: None,
             dual_threshold: 0,
-            eval_scale: 1000,
+            // 250 measured best for the v1 Deep4L net: every doubling of the eval scale above
+            // this lost Elo (`1000 -> 500 +82.59`, `500 -> 333 +46.60`, `333 -> 250 +29.02`,
+            // `250 -> 190 -17.39` at 5+0.05, 60 games each).
+            eval_scale: 250,
         }
     }
 }

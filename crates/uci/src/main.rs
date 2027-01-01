@@ -533,7 +533,7 @@ fn main() {
                     "option name DualNetThreshold type spin default {DEFAULT_DUAL_NET_THRESHOLD} min 0 max 2000"
                 );
                 println!("option name SyzygyPath type string default <empty>");
-                println!("option name EvalScale type spin default 1000 min 100 max 2000");
+                println!("option name EvalScale type spin default 250 min 100 max 2000");
                 println!(
                     "option name IdleDecommitSec type spin default {DEFAULT_IDLE_DECOMMIT_SEC} min 0 max 3600"
                 );
