@@ -142,6 +142,20 @@ struct SharedState {
     tt_lifecycle: Mutex<()>,
 }
 
+/// Drop every cached search artefact that was derived from the previous network / eval scale.
+///
+/// NNUE-derived TT bounds, correction histories and history tables are stale the instant the
+/// evaluation function changes: a persistent process that swaps `EvalFile`, `FastEvalFile`,
+/// `DualNetThreshold` or `EvalScale` must behave exactly like a fresh process configured with
+/// the new evaluation (correctness audit, 2027-01-01).
+fn invalidate_eval_caches(pool: &SearchPool, shared: &SharedState) {
+    pool.stop_search();
+    pool.clear_histories();
+    let _guard = shared.tt_lifecycle.lock().unwrap();
+    shared.tt.lock().unwrap().clear();
+    shared.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+}
+
 fn compute_time_budgets(
     pos: &Position,
     wtime: Option<u64>,
@@ -619,6 +633,7 @@ fn main() {
                             opts.eval_file.clear();
                             nnue_bundle.big = None;
                             pool.set_nnue(nnue_bundle.clone());
+                            invalidate_eval_caches(&pool, &shared);
                             println!("info string nnue {}", nnue_bundle.summary());
                         } else {
                             match load_big_net(Path::new(&val)) {
@@ -626,6 +641,7 @@ fn main() {
                                     opts.eval_file = val;
                                     nnue_bundle.big = Some(net);
                                     pool.set_nnue(nnue_bundle.clone());
+                                    invalidate_eval_caches(&pool, &shared);
                                     println!("info string nnue {}", nnue_bundle.summary());
                                 }
                                 Err(e) => println!("info string error loading EvalFile: {e}"),
@@ -638,6 +654,7 @@ fn main() {
                             opts.fast_eval_file.clear();
                             nnue_bundle.fast = None;
                             pool.set_nnue(nnue_bundle.clone());
+                            invalidate_eval_caches(&pool, &shared);
                             println!("info string nnue {}", nnue_bundle.summary());
                         } else {
                             match load_fast_net(Path::new(&val)) {
@@ -645,6 +662,7 @@ fn main() {
                                     opts.fast_eval_file = val;
                                     nnue_bundle.fast = Some(net);
                                     pool.set_nnue(nnue_bundle.clone());
+                                    invalidate_eval_caches(&pool, &shared);
                                     println!("info string nnue {}", nnue_bundle.summary());
                                 }
                                 Err(e) => println!("info string error loading FastEvalFile: {e}"),
@@ -658,6 +676,7 @@ fn main() {
                             opts.dual_net_threshold = clamped;
                             nnue_bundle.dual_threshold = clamped;
                             pool.set_nnue(nnue_bundle.clone());
+                            invalidate_eval_caches(&pool, &shared);
                             println!("info string nnue {}", nnue_bundle.summary());
                             let _ = io::stdout().flush();
                         }
@@ -717,6 +736,7 @@ fn main() {
                             let clamped = v.clamp(100, 2000);
                             nnue_bundle.eval_scale = clamped;
                             pool.set_nnue(nnue_bundle.clone());
+                            invalidate_eval_caches(&pool, &shared);
                             println!("info string nnue {}", nnue_bundle.summary());
                             let _ = io::stdout().flush();
                         }

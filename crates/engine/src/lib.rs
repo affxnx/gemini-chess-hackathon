@@ -262,6 +262,92 @@ mod tests {
     }
 
     #[test]
+    fn has_any_legal_parity_with_generate_legal() {
+        init();
+        // Explicit edge positions: stalemate / checkmate / startpos.
+        let stalemate = Position::from_fen("7k/5K2/6Q1/8/8/8/8/8 b - - 1 1").unwrap();
+        assert!(!crate::movegen::has_any_legal(&stalemate));
+        let mate = Position::from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 1 1").unwrap();
+        assert!(mate.in_check());
+        assert!(!crate::movegen::has_any_legal(&mate));
+        assert!(crate::movegen::has_any_legal(&Position::startpos()));
+
+        // Deterministic random playouts from the 5 standard positions.
+        let mut checked = 0u64;
+        let mut list = MoveList::new();
+        for fen in [STARTPOS_FEN, KIWIPETE, POS3, POS4, POS5] {
+            let mut pos = Position::from_fen(fen).unwrap();
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ pos.hash;
+            for _ in 0..400 {
+                generate_legal(&pos, &mut list);
+                assert_eq!(
+                    crate::movegen::has_any_legal(&pos),
+                    !list.is_empty(),
+                    "has_any_legal mismatch in {}",
+                    pos.to_fen()
+                );
+                checked += 1;
+                if list.is_empty() {
+                    break;
+                }
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let mv = list.as_slice()[((seed >> 33) as usize) % list.len()];
+                pos.make_move(mv);
+            }
+        }
+        assert!(checked >= 1500, "fuzz coverage too small: {checked}");
+    }
+
+    #[test]
+    fn qsearch_scores_stalemate_as_draw() {
+        init();
+        let tt = TranspositionTable::with_mb(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut searcher = Searcher::new(&tt, stop);
+        // Black to move: h8 is not attacked, g8/g7/h7 are all covered -> stalemate.
+        let mut stalemate = Position::from_fen("7k/5K2/6Q1/8/8/8/8/8 b - - 1 1").unwrap();
+        assert!(!stalemate.in_check());
+        let mut list = MoveList::new();
+        generate_legal(&stalemate, &mut list);
+        assert!(list.is_empty(), "FEN must be a stalemate");
+        let score = searcher.debug_qsearch(&mut stalemate);
+        assert_eq!(
+            score, 0,
+            "qsearch must score a stalemate node as 0 (draw), got {score}"
+        );
+
+        // Same node one ply earlier: after g5g6 the position is stalemate, so the
+        // search of the parent must see a draw, not a winning eval.
+        let mut parent = Position::from_fen("7k/5K2/8/6Q1/8/8/8/8 w - - 0 1").unwrap();
+        let g5g6 = parent.parse_uci_move("g5g6").unwrap();
+        parent.make_move(g5g6);
+        assert!(!parent.in_check());
+        let mut list2 = MoveList::new();
+        generate_legal(&parent, &mut list2);
+        assert!(list2.is_empty(), "g5g6 must stalemate");
+        assert_eq!(searcher.debug_qsearch(&mut parent), 0);
+    }
+
+    #[test]
+    fn qsearch_checkmate_is_mate_not_stalemate() {
+        init();
+        let tt = TranspositionTable::with_mb(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut searcher = Searcher::new(&tt, stop);
+        // Black to move, in check (Qg7#) and with no legal move.
+        let mut mated = Position::from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 1 1").unwrap();
+        assert!(mated.in_check());
+        let score = searcher.debug_qsearch(&mut mated);
+        assert_eq!(score, -SCORE_MATE, "checkmate at ply 0 must be -MATE");
+        // A quiet position must not be scored as a draw by the stalemate guard.
+        let mut quiet = Position::from_fen(STARTPOS_FEN).unwrap();
+        let s = searcher.debug_qsearch(&mut quiet);
+        assert!(s.abs() < 200, "startpos qsearch should be a normal eval, got {s}");
+    }
+
+    #[test]
     fn is_legal_move_exact_parity_and_fuzz() {
         init();
         let fens = [STARTPOS_FEN, KIWIPETE, POS3, POS4, POS5];

@@ -138,6 +138,184 @@ pub fn generate_quiets(pos: &Position, list: &mut MoveList) {
     generate_impl::<MODE_QUIET>(pos, list);
 }
 
+/// Early-exit test: does the side to move have at least one strictly legal move?
+///
+/// Semantically identical to `!generate_legal(pos, ..).is_empty()` but returns true as soon
+/// as the first legal move is found, with no move list built. Used by quiescence search to
+/// tell a horizon stalemate (score 0) from an ordinary quiet position (stand-pat eval).
+#[inline]
+pub fn has_any_legal(pos: &Position) -> bool {
+    let us = pos.side;
+    let them = us.flip();
+    let occ = pos.occupancy();
+    let us_bb = pos.color_bb[us.index()];
+    let them_bb = pos.color_bb[them.index()];
+    let empty = !occ;
+    let ksq = pos.king_square(us);
+    let occ_no_king = occ ^ ksq.bit();
+
+    // 1. King moves.
+    let mut k_moves = king_attacks(ksq) & !us_bb;
+    while k_moves != 0 {
+        let to = pop_lsb(&mut k_moves);
+        if !pos.is_square_attacked(to, them, occ_no_king) {
+            return true;
+        }
+    }
+
+    // Double check: only king moves are legal.
+    if more_than_one(pos.checkers) {
+        return false;
+    }
+
+    let (target_mask, in_single_check, checker_sq) = if pos.checkers != 0 {
+        let csq = Square(pos.checkers.trailing_zeros() as u8);
+        (between(ksq, csq) | csq.bit(), true, csq)
+    } else {
+        (!0u64, false, Square(0))
+    };
+    let move_targets = target_mask & !us_bb;
+    let pinned = pos.pinned;
+
+    // 2. Pawns (pushes, double pushes, captures, promotions).
+    let pawns = pos.pieces(us, PieceType::Pawn);
+    let double_start_mask = if us == Color::White { RANK_2 } else { RANK_7 };
+    let mut pawn_bb = pawns;
+    while pawn_bb != 0 {
+        let from = pop_lsb(&mut pawn_bb);
+        let pin_mask = if (pinned & from.bit()) != 0 {
+            line(ksq, from)
+        } else {
+            !0u64
+        };
+        let push_sq = if us == Color::White {
+            Square(from.0 + 8)
+        } else {
+            Square(from.0 - 8)
+        };
+        let push_bit = push_sq.bit();
+        if (empty & push_bit) != 0 {
+            if (push_bit & target_mask & pin_mask) != 0 {
+                return true;
+            }
+            if (from.bit() & double_start_mask) != 0 {
+                let d_bit = if us == Color::White {
+                    Square(from.0 + 16).bit()
+                } else {
+                    Square(from.0 - 16).bit()
+                };
+                if (empty & d_bit) != 0 && (d_bit & target_mask & pin_mask) != 0 {
+                    return true;
+                }
+            }
+        }
+        if (pawn_attacks(us, from) & them_bb & target_mask & pin_mask) != 0 {
+            return true;
+        }
+    }
+
+    // En passant.
+    if let Some(ep_sq) = pos.ep_sq {
+        let ep_cap_sq = if us == Color::White {
+            Square(ep_sq.0 - 8)
+        } else {
+            Square(ep_sq.0 + 8)
+        };
+        let ep_allowed_in_check = !in_single_check
+            || checker_sq == ep_cap_sq
+            || (between(ksq, checker_sq) & ep_sq.bit()) != 0;
+        if ep_allowed_in_check {
+            let mut ep_from_bb = pawn_attacks(them, ep_sq) & pawns;
+            let file_mask = match ep_sq.file() {
+                0 => NOT_FILE_H,
+                7 => NOT_FILE_A,
+                _ => !0u64,
+            };
+            ep_from_bb &= file_mask;
+            while ep_from_bb != 0 {
+                let from = pop_lsb(&mut ep_from_bb);
+                if is_ep_legal(pos, ksq, from, ep_sq) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3. Knights (pinned knights can never move).
+    let mut knights = pos.pieces(us, PieceType::Knight) & !pinned;
+    while knights != 0 {
+        let from = pop_lsb(&mut knights);
+        if (knight_attacks(from) & move_targets) != 0 {
+            return true;
+        }
+    }
+
+    // 4. Bishops + Queens (diagonal).
+    let mut diag = (pos.pieces(us, PieceType::Bishop) | pos.pieces(us, PieceType::Queen)) & us_bb;
+    while diag != 0 {
+        let from = pop_lsb(&mut diag);
+        let pin_mask = if (pinned & from.bit()) != 0 {
+            line(ksq, from)
+        } else {
+            !0u64
+        };
+        if (bishop_attacks(from, occ) & move_targets & pin_mask) != 0 {
+            return true;
+        }
+    }
+
+    // 5. Rooks + Queens (orthogonal).
+    let mut ortho = (pos.pieces(us, PieceType::Rook) | pos.pieces(us, PieceType::Queen)) & us_bb;
+    while ortho != 0 {
+        let from = pop_lsb(&mut ortho);
+        let pin_mask = if (pinned & from.bit()) != 0 {
+            line(ksq, from)
+        } else {
+            !0u64
+        };
+        if (rook_attacks(from, occ) & move_targets & pin_mask) != 0 {
+            return true;
+        }
+    }
+
+    // 6. Castling.
+    if !in_single_check {
+        if us == Color::White {
+            if pos.castling.has(CastlingRights::WK)
+                && (occ & 0x60) == 0
+                && !pos.is_square_attacked(Square(5), them, occ)
+                && !pos.is_square_attacked(Square(6), them, occ)
+            {
+                return true;
+            }
+            if pos.castling.has(CastlingRights::WQ)
+                && (occ & 0x0E) == 0
+                && !pos.is_square_attacked(Square(3), them, occ)
+                && !pos.is_square_attacked(Square(2), them, occ)
+            {
+                return true;
+            }
+        } else {
+            if pos.castling.has(CastlingRights::BK)
+                && (occ & (0x60u64 << 56)) == 0
+                && !pos.is_square_attacked(Square(61), them, occ)
+                && !pos.is_square_attacked(Square(62), them, occ)
+            {
+                return true;
+            }
+            if pos.castling.has(CastlingRights::BQ)
+                && (occ & (0x0Eu64 << 56)) == 0
+                && !pos.is_square_attacked(Square(59), them, occ)
+                && !pos.is_square_attacked(Square(58), them, occ)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 #[inline]
 fn generate_impl<const MODE: u8>(pos: &Position, list: &mut MoveList) {
     list.clear();

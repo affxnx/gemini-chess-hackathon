@@ -12,7 +12,7 @@
 use crate::attacks::{bishop_attacks, knight_attacks, pawn_attacks, rook_attacks};
 use crate::board::Position;
 use crate::history::{history_bonus, HistoryTables};
-use crate::movegen::{generate_legal, generate_noisy, MoveList};
+use crate::movegen::{generate_legal, generate_noisy, has_any_legal, MoveList};
 use crate::movepicker::{MovePicker, PrevMoves, QMovePicker};
 use crate::nnue::{NnueBundle, NnueEvalState};
 use crate::syzygy::{SyzygyTb, TbWdl};
@@ -425,6 +425,13 @@ impl<'a> Searcher<'a> {
             let prev1 = self.prev_moves(ply).prev1;
             let raw = self.nnue.evaluate(pos, ply, IS_PV);
             stand_pat = self.hist.correct_eval(pos, raw, prev1);
+            // Horizon stalemate exactness: with no legal move anywhere the score is 0 (draw),
+            // never the static eval. `has_any_legal` returns on the first legal move it finds
+            // and must run before the stand-pat beta cutoff, which would otherwise return a
+            // (usually hopeless) eval as a fail-high for the stalemated side.
+            if !has_any_legal(pos) {
+                return 0;
+            }
             best_score = stand_pat;
             if stand_pat >= beta {
                 return stand_pat;
@@ -1246,11 +1253,32 @@ impl<'a> Searcher<'a> {
         let mut completed_depth = 0u8;
         let base_asp = self.tune.asp + self.aspiration_offset;
 
-        for depth in 1..=limits.max_depth {
+        // UCI `go infinite` must not stop on its own: allow the iteration loop to keep
+        // deepening past the default 64-ply ceiling (simple endgames reach it in seconds
+        // because of the TT) until the GUI sends `stop`.
+        const INFINITE_MAX_DEPTH: u8 = 200;
+        let depth_cap = if limits.infinite {
+            INFINITE_MAX_DEPTH
+        } else {
+            limits.max_depth
+        };
+
+        let mut depth = 0u8;
+        loop {
+            // `go infinite` must never leave the loop on its own (UCI: the search runs
+            // until `stop`). At the depth cap the search simply re-iterates the same depth
+            // until the GUI stops it instead of exiting; a non-infinite search ends here.
+            if depth < depth_cap {
+                depth += 1;
+            } else if limits.infinite {
+                // saturated: repeat the cap depth until `stop`
+            } else {
+                break;
+            }
             // Helper thread diversity: skip alternating even/odd depths starting at depth 4.
             if self.thread_id > 0
                 && depth >= 4
-                && depth < limits.max_depth
+                && depth < depth_cap
                 && ((depth as usize + self.thread_id) & 1) == 0
             {
                 continue;
@@ -1479,6 +1507,9 @@ impl<'a> Searcher<'a> {
                     break;
                 }
             }
+            if !limits.infinite && depth >= depth_cap {
+                break;
+            }
         }
 
         let agg_nodes = self.aggregate_nodes();
@@ -1505,5 +1536,21 @@ impl<'a> Searcher<'a> {
             elapsed_ms: self.start.elapsed_ms(),
             lines: last_lines,
         }
+    }
+}
+
+#[cfg(test)]
+impl Searcher<'_> {
+    /// Test-only direct quiescence entry (fresh state, stm POV, cp).
+    ///
+    /// Used by the regression tests for horizon correctness (stalemate in qsearch).
+    pub(crate) fn debug_qsearch(&mut self, pos: &mut Position) -> i32 {
+        self.nodes = 0;
+        self.seldepth = 0;
+        self.aborted = false;
+        self.start = Clock::now();
+        self.tm = TimeManager::disabled();
+        self.nnue.reset_root();
+        self.qsearch::<false>(pos, -SCORE_INF, SCORE_INF, 0)
     }
 }
