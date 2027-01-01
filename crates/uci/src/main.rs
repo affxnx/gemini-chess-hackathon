@@ -112,6 +112,7 @@ struct UciOptions {
     idle_decommit_sec: u64,
     auto_stop_stability: u8,
     move_overhead_ms: u64,
+    tune: engine::TuneParams,
 }
 
 impl Default for UciOptions {
@@ -127,6 +128,7 @@ impl Default for UciOptions {
             idle_decommit_sec: DEFAULT_IDLE_DECOMMIT_SEC,
             auto_stop_stability: DEFAULT_AUTO_STOP_STABILITY,
             move_overhead_ms: DEFAULT_MOVE_OVERHEAD_MS,
+            tune: engine::TuneParams::default(),
         }
     }
 }
@@ -251,6 +253,8 @@ fn parse_go_limits(
         }
         i += 1;
     }
+
+    limits.tune = opts.tune;
 
     if !limits.infinite {
         if let Some(mt) = movetime {
@@ -547,6 +551,16 @@ fn main() {
                 println!(
                     "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max 5000"
                 );
+                // Tunable search constants (SPSA / coordinate tuning without a rebuild).
+                let d = engine::TuneParams::default();
+                println!("option name TuneLmrQuiet type spin default {} min -1024 max 1024", d.lmr_quiet);
+                println!("option name TuneLmrNoisy type spin default {} min -1024 max 1024", d.lmr_noisy);
+                println!("option name TuneRfp type spin default {} min 20 max 200", d.rfp);
+                println!("option name TuneNmp type spin default {} min 0 max 8", d.nmp);
+                println!("option name TuneFut type spin default {} min 0 max 400", d.fut);
+                println!("option name TuneFutDepth type spin default {} min 0 max 300", d.fut_depth);
+                println!("option name TuneSeeQuiet type spin default {} min 0 max 200", d.see_quiet);
+                println!("option name TuneAsp type spin default {} min 4 max 200", d.asp);
                 println!(
                     "info string backend {} nnue_simd {} {}",
                     attacks::backend_name(),
@@ -652,6 +666,46 @@ fn main() {
                             pool.set_nnue(nnue_bundle.clone());
                             println!("info string nnue {}", nnue_bundle.summary());
                             let _ = io::stdout().flush();
+                        }
+                    }
+                    "tunelmrquiet" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.lmr_quiet = v.clamp(-1024, 1024);
+                        }
+                    }
+                    "tunelmrnoisy" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.lmr_noisy = v.clamp(-1024, 1024);
+                        }
+                    }
+                    "tunerfp" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.rfp = v.clamp(20, 200);
+                        }
+                    }
+                    "tunenmp" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.nmp = v.clamp(0, 8);
+                        }
+                    }
+                    "tunefut" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.fut = v.clamp(0, 400);
+                        }
+                    }
+                    "tunefutdepth" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.fut_depth = v.clamp(0, 300);
+                        }
+                    }
+                    "tuneseequiet" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.see_quiet = v.clamp(0, 200);
+                        }
+                    }
+                    "tuneasp" => {
+                        if let Ok(v) = val.parse::<i32>() {
+                            opts.tune.asp = v.clamp(4, 200);
                         }
                     }
                     "syzygypath" => {

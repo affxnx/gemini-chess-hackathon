@@ -29,7 +29,7 @@ pub use nnue::{
     BigNet, BigPairwiseNet, DeepBigNet, FastNet, NnueBundle, NnueEvalState, PairwiseNet,
     WeightBytes,
 };
-pub use search::{PvLine, SearchLimits, SearchResult, Searcher};
+pub use search::{PvLine, SearchLimits, SearchResult, Searcher, TuneParams};
 #[cfg(not(target_arch = "wasm32"))]
 pub use smp::SearchPool;
 pub use syzygy::{SyzygyTb, TbWdl};

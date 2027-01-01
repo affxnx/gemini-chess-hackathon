@@ -40,6 +40,41 @@ fn lmr_table() -> &'static [[i32; 64]; 64] {
     })
 }
 
+/// Tunable search constants (exposed as UCI options so SPSA can drive them without a rebuild).
+#[derive(Clone, Copy, Debug)]
+pub struct TuneParams {
+    /// Added to the fractional LMR reduction (1024ths of a ply) for quiet moves.
+    pub lmr_quiet: i32,
+    /// Added to the fractional LMR reduction (1024ths of a ply) for noisy moves.
+    pub lmr_noisy: i32,
+    /// Reverse futility pruning margin per depth (`eval - rfp * depth >= beta`).
+    pub rfp: i32,
+    /// Null-move pruning base (`r = nmp + depth / 4 + ...`).
+    pub nmp: i32,
+    /// Futility pruning: `eval + fut + fut_depth * depth <= alpha`.
+    pub fut: i32,
+    pub fut_depth: i32,
+    /// SEE pruning margin per depth for quiet moves.
+    pub see_quiet: i32,
+    /// Aspiration window half-width at the root (cp).
+    pub asp: i32,
+}
+
+impl Default for TuneParams {
+    fn default() -> Self {
+        Self {
+            lmr_quiet: 0,
+            lmr_noisy: 0,
+            rfp: 75,
+            nmp: 3,
+            fut: 110,
+            fut_depth: 95,
+            see_quiet: 60,
+            asp: 16,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchLimits {
     pub infinite: bool,
@@ -50,6 +85,7 @@ pub struct SearchLimits {
     pub multipv: usize,
     /// `0` disables stability auto-stop completely (strict infinite analysis).
     pub auto_stop_stability: u8,
+    pub tune: TuneParams,
 }
 
 impl Default for SearchLimits {
@@ -62,6 +98,7 @@ impl Default for SearchLimits {
             opt_time_ms: None,
             multipv: 1,
             auto_stop_stability: 0,
+            tune: TuneParams::default(),
         }
     }
 }
@@ -162,6 +199,7 @@ pub struct Searcher<'a> {
     pub thread_id: usize,
     pub lmr_offset: i32,
     pub aspiration_offset: i32,
+    pub tune: TuneParams,
     pub bump_tt_age: bool,
     seldepth: u8,
     aborted: bool,
@@ -204,6 +242,7 @@ impl<'a> Searcher<'a> {
             thread_id: 0,
             lmr_offset: 0,
             aspiration_offset: 0,
+            tune: TuneParams::default(),
             bump_tt_age: true,
             seldepth: 0,
             aborted: false,
@@ -234,6 +273,7 @@ impl<'a> Searcher<'a> {
             thread_id: 0,
             lmr_offset: 0,
             aspiration_offset: 0,
+            tune: TuneParams::default(),
             bump_tt_age: true,
             seldepth: 0,
             aborted: false,
@@ -578,7 +618,7 @@ impl<'a> Searcher<'a> {
         if !IS_PV && !ROOT && !in_check && excluded.is_none() {
             // Reverse Futility Pruning (RFP).
             if depth <= 8
-                && eval - 75 * (depth - (improving as i32)).max(0) >= beta
+                && eval - self.tune.rfp * (depth - (improving as i32)).max(0) >= beta
                 && eval < SCORE_MATE_THRESHOLD
             {
                 return eval;
@@ -603,7 +643,7 @@ impl<'a> Searcher<'a> {
                 && pos.has_non_pawn_material(pos.side)
                 && beta.abs() < SCORE_MATE_THRESHOLD
             {
-                let r = 3 + depth / 4 + ((eval - beta) / 200).min(3);
+                let r = self.tune.nmp + depth / 4 + ((eval - beta) / 200).min(3);
                 self.stack[ply].moved_pt = PieceType::None;
                 self.stack[ply].moved_piece = 12;
                 self.nnue.push_null(ply);
@@ -788,7 +828,7 @@ impl<'a> Searcher<'a> {
                         continue;
                     }
                     // Futility Pruning — skip all remaining quiets immediately!
-                    if depth <= 7 && eval + 110 + 95 * depth <= alpha {
+                    if depth <= 7 && eval + self.tune.fut + self.tune.fut_depth * depth <= alpha {
                         picker.skip_remaining_quiets();
                         continue;
                     }
@@ -806,7 +846,7 @@ impl<'a> Searcher<'a> {
                                 continue;
                             }
                         }
-                    } else if !pos.see_ge(mv, -60 * depth) {
+                    } else if !pos.see_ge(mv, -self.tune.see_quiet * depth) {
                         continue;
                     }
                 }
@@ -919,6 +959,9 @@ impl<'a> Searcher<'a> {
                     }
                     if !is_noisy {
                         r_1024 -= ((quiet_hist * 1024) / 4096).clamp(-2048, 2048);
+                        r_1024 += self.tune.lmr_quiet;
+                    } else {
+                        r_1024 += self.tune.lmr_noisy;
                     }
                     r_ply = (r_1024 / 1024).clamp(0, (new_depth - 1).max(0));
                 }
@@ -1099,6 +1142,7 @@ impl<'a> Searcher<'a> {
         self.nmp_min_ply = 0;
         self.start = Clock::now();
         self.max_nodes = limits.max_nodes;
+        self.tune = limits.tune;
         self.tm = if limits.infinite {
             TimeManager::disabled()
         } else if let (Some(opt), Some(max)) = (limits.opt_time_ms, limits.max_time_ms) {
@@ -1192,7 +1236,7 @@ impl<'a> Searcher<'a> {
         let mut best_move = root_moves[0].mv;
         let mut best_score = 0;
         let mut completed_depth = 0u8;
-        let base_asp = 16 + self.aspiration_offset;
+        let base_asp = self.tune.asp + self.aspiration_offset;
 
         for depth in 1..=limits.max_depth {
             // Helper thread diversity: skip alternating even/odd depths starting at depth 4.
