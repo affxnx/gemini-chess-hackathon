@@ -49,13 +49,17 @@ def clamp(v: float, lo: float, hi: float) -> float:
 
 
 def run_match(engine: str, a_opts: dict, games: int, tc: str, threads: int, hash_mb: int,
-              out_pgn: str, concurrency: int) -> float:
+              out_pgn: str, concurrency: int, base_opts: list[str] | None = None) -> float:
     """Returns the score of engine A (tuned) in points (win=1, draw=0.5)."""
     rounds = max(1, games // 2)
     ea = ["-engine", f"cmd={engine}", "name=tuned", f"option.Threads={threads}", f"option.Hash={hash_mb}"]
+    for kv in (base_opts or []):
+        ea += [f"option.{kv}"]
     for k, v in a_opts.items():
         ea += [f"option.{k}={int(round(v))}"]
     eb = ["-engine", f"cmd={engine}", "name=base", f"option.Threads={threads}", f"option.Hash={hash_mb}"]
+    for kv in (base_opts or []):
+        eb += [f"option.{kv}"]
     args = ea + eb + [
         "-each", f"tc={tc}",
         "-openings", f"file={OPENINGS}", "format=epd", "order=random",
@@ -87,6 +91,8 @@ def main():
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--out", default=os.path.join(BENCH, "spsa_run"))
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--base-opt", action="append", default=[],
+                    help="extra option applied to BOTH engines, e.g. EvalFile=weights/nnue_big_deep.bin")
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
@@ -122,7 +128,7 @@ def main():
             pgn = f"{args.out}_iter{k}_{'p' if sign > 0 else 'm'}.pgn"
             print(f"  iter {k} {'+' if sign > 0 else '-'} {trial}", flush=True)
             s = run_match(args.engine, trial, args.games, args.tc, args.threads, args.hash, pgn,
-                          args.concurrency)
+                          args.concurrency, args.base_opt)
             scores.append(s)
             try:
                 os.remove(pgn)
