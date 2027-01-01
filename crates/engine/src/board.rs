@@ -22,8 +22,6 @@ pub struct UndoState {
     hash: u64,
     pawn_key: u64,
     non_pawn_key: [u64; 2],
-    minor_key: u64,
-    major_key: u64,
     checkers: u64,
     pinned: u64,
 }
@@ -41,8 +39,6 @@ pub struct Position {
     pub hash: u64,
     pub pawn_key: u64,
     pub non_pawn_key: [u64; 2],
-    pub minor_key: u64,
-    pub major_key: u64,
     pub checkers: u64,
     pub pinned: u64,
     pub history: Vec<UndoState>,
@@ -68,8 +64,6 @@ impl Position {
             hash: 0,
             pawn_key: 0,
             non_pawn_key: [0; 2],
-            minor_key: 0,
-            major_key: 0,
             checkers: 0,
             pinned: 0,
             history: Vec::with_capacity(1024),
@@ -108,36 +102,18 @@ impl Position {
     }
 
     #[inline(always)]
-    fn toggle_sub_keys(&mut self, piece: Piece, delta: u64) {
-        match piece.piece_type() {
-            PieceType::Pawn => self.pawn_key ^= delta,
-            PieceType::Knight | PieceType::Bishop => {
-                self.non_pawn_key[piece.color().index()] ^= delta;
-                self.minor_key ^= delta;
-            }
-            PieceType::Rook | PieceType::Queen => {
-                self.non_pawn_key[piece.color().index()] ^= delta;
-                self.major_key ^= delta;
-            }
-            PieceType::King => {
-                self.non_pawn_key[piece.color().index()] ^= delta;
-                self.minor_key ^= delta;
-                self.major_key ^= delta;
-            }
-            PieceType::None => {}
-        }
-    }
-
-    #[inline(always)]
     pub fn put_piece(&mut self, sq: Square, piece: Piece) {
         debug_assert!(self.mailbox[sq.index()].is_none());
         let bit = sq.bit();
         self.piece_bb[piece.piece_type().index()] |= bit;
         self.color_bb[piece.color().index()] |= bit;
         self.mailbox[sq.index()] = piece;
-        let k = PIECE_KEYS[piece.index()][sq.index()];
-        self.hash ^= k;
-        self.toggle_sub_keys(piece, k);
+        self.hash ^= PIECE_KEYS[piece.index()][sq.index()];
+        if piece.piece_type() == PieceType::Pawn {
+            self.pawn_key ^= PIECE_KEYS[piece.index()][sq.index()];
+        } else {
+            self.non_pawn_key[piece.color().index()] ^= PIECE_KEYS[piece.index()][sq.index()];
+        }
     }
 
     #[inline(always)]
@@ -148,9 +124,12 @@ impl Position {
         self.piece_bb[piece.piece_type().index()] ^= bit;
         self.color_bb[piece.color().index()] ^= bit;
         self.mailbox[sq.index()] = Piece::NONE;
-        let k = PIECE_KEYS[piece.index()][sq.index()];
-        self.hash ^= k;
-        self.toggle_sub_keys(piece, k);
+        self.hash ^= PIECE_KEYS[piece.index()][sq.index()];
+        if piece.piece_type() == PieceType::Pawn {
+            self.pawn_key ^= PIECE_KEYS[piece.index()][sq.index()];
+        } else {
+            self.non_pawn_key[piece.color().index()] ^= PIECE_KEYS[piece.index()][sq.index()];
+        }
         piece
     }
 
@@ -167,7 +146,11 @@ impl Position {
         let idx = piece.index();
         let delta = PIECE_KEYS[idx][from.index()] ^ PIECE_KEYS[idx][to.index()];
         self.hash ^= delta;
-        self.toggle_sub_keys(piece, delta);
+        if piece.piece_type() == PieceType::Pawn {
+            self.pawn_key ^= delta;
+        } else {
+            self.non_pawn_key[piece.color().index()] ^= delta;
+        }
     }
 
     #[inline(always)]
@@ -652,28 +635,6 @@ impl Position {
         keys
     }
 
-    pub fn compute_minor_key(&self) -> u64 {
-        let mut h = 0u64;
-        for sq in 0..64 {
-            let p = self.mailbox[sq];
-            if matches!(p.piece_type(), PieceType::Knight | PieceType::Bishop | PieceType::King) {
-                h ^= PIECE_KEYS[p.index()][sq];
-            }
-        }
-        h
-    }
-
-    pub fn compute_major_key(&self) -> u64 {
-        let mut h = 0u64;
-        for sq in 0..64 {
-            let p = self.mailbox[sq];
-            if matches!(p.piece_type(), PieceType::Rook | PieceType::Queen | PieceType::King) {
-                h ^= PIECE_KEYS[p.index()][sq];
-            }
-        }
-        h
-    }
-
     pub fn from_fen(fen: &str) -> Result<Self, String> {
         let mut pos = Position::empty();
         let parts: Vec<&str> = fen.split_whitespace().collect();
@@ -761,8 +722,6 @@ impl Position {
         pos.hash = pos.compute_hash();
         pos.pawn_key = pos.compute_pawn_key();
         pos.non_pawn_key = pos.compute_non_pawn_keys();
-        pos.minor_key = pos.compute_minor_key();
-        pos.major_key = pos.compute_major_key();
         pos.update_check_and_pins();
         Ok(pos)
     }
@@ -845,8 +804,6 @@ impl Position {
             hash: self.hash,
             pawn_key: self.pawn_key,
             non_pawn_key: self.non_pawn_key,
-            minor_key: self.minor_key,
-            major_key: self.major_key,
             checkers: self.checkers,
             pinned: self.pinned,
         });
@@ -984,8 +941,6 @@ impl Position {
         self.hash = undo.hash;
         self.pawn_key = undo.pawn_key;
         self.non_pawn_key = undo.non_pawn_key;
-        self.minor_key = undo.minor_key;
-        self.major_key = undo.major_key;
         self.checkers = undo.checkers;
         self.pinned = undo.pinned;
     }
@@ -1000,8 +955,6 @@ impl Position {
             hash: self.hash,
             pawn_key: self.pawn_key,
             non_pawn_key: self.non_pawn_key,
-            minor_key: self.minor_key,
-            major_key: self.major_key,
             checkers: self.checkers,
             pinned: self.pinned,
         });
@@ -1024,8 +977,6 @@ impl Position {
         self.hash = undo.hash;
         self.pawn_key = undo.pawn_key;
         self.non_pawn_key = undo.non_pawn_key;
-        self.minor_key = undo.minor_key;
-        self.major_key = undo.major_key;
         self.checkers = undo.checkers;
         self.pinned = undo.pinned;
     }
@@ -1143,12 +1094,6 @@ impl Position {
         }
         if self.non_pawn_key != self.compute_non_pawn_keys() {
             return Err("non_pawn_key mismatch".to_string());
-        }
-        if self.minor_key != self.compute_minor_key() {
-            return Err("minor_key mismatch".to_string());
-        }
-        if self.major_key != self.compute_major_key() {
-            return Err("major_key mismatch".to_string());
         }
         let mut clone = self.clone();
         clone.update_check_and_pins();

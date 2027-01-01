@@ -728,7 +728,6 @@ impl<'a> Searcher<'a> {
         }
 
         let lmr = lmr_table();
-        let tt_capture = !tt_move.is_none() && tt_move.is_capture();
         let mut direct_check_mask: Option<[u64; 6]> = None;
 
         let mut picker = MovePicker::new(pos, &self.hist, ply, tt_move, prev);
@@ -915,16 +914,11 @@ impl<'a> Searcher<'a> {
                     if !improving {
                         r_1024 += 1024;
                     }
-                    if tt_capture && !is_noisy {
-                        r_1024 += 1024;
-                    }
                     if gives_check || picked.is_priority_quiet {
                         r_1024 -= 1024;
                     }
                     if !is_noisy {
-                        r_1024 -= ((quiet_hist * 1024) / 8192).clamp(-2560, 2560);
-                    } else {
-                        r_1024 -= ((picked.score * 1024) / 6144).clamp(-1536, 1536);
+                        r_1024 -= ((quiet_hist * 1024) / 4096).clamp(-2048, 2048);
                     }
                     r_ply = (r_1024 / 1024).clamp(0, (new_depth - 1).max(0));
                 }
