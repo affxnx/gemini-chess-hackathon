@@ -21,8 +21,13 @@ https://colab.research.google.com/github/affxnx/gemini-chess-hackathon/blob/main
 1. Open the 1-click Colab URL above (or upload `trainer/colab_train_nnue.ipynb` to Drive).
 2. Select **Runtime → Change runtime type → A100 GPU (High-RAM)**.
 3. Run all cells top-to-bottom:
-   - Streams 8 S2 shards onto Colab NVMe (**0 bytes** on local `C:` SSD!).
-   - Trains `FastNet` (`100` superbatches, ~3 min) and **`Deep4L BigNet`** (`400` superbatches, ~35–45 min).
+   - Streams 4 `linrock/bullet-training-data` S2 shards onto Colab NVMe one at a time
+     (**0 bytes** on local `C:` SSD). One shard is ~9.0 GB compressed -> ~17.6 GB decompressed
+     (measured 1.96x, 32 B/position, ~550M positions), so the 4-shard set is ~70 GB / ~2.2B
+     positions and each `.zst` is deleted right after decompression. 8 shards (141 GB) does not
+     fit a Colab disk.
+   - Trains `FastNet` (`100` superbatches, ~3 min) and **`Deep4L BigNet`** (`400` superbatches,
+     ~35–65 min; 40B samples = ~18 epochs over 2.2B positions).
    - Verifies both outputs with `verify_weights.py` (byte sizes, `|l1w| <= 127`, zero NaN/Inf, startpos sanity eval).
    - Saves final compact `.bin` weights to `/MyDrive/GeminiChessHackathon/weights/`.
 4. Download **only** `nnue_big_deep.bin` (`15.15 MiB`) and `nnue_fast.bin` (`194 KiB`) into `C:\Users\Affan\Documents\Hackathon\weights\` (gitignored!).
