@@ -1800,17 +1800,15 @@ impl NnueEvalState {
 
     #[inline]
     pub fn evaluate(&mut self, pos: &Position, ply: usize, is_pv: bool) -> i32 {
-        // Dual-Net fast path: skip BigNet completely on clearly decided non-PV nodes!
-        if !is_pv && self.bundle.dual_threshold > 0 {
-            if let (Some(fast), Some(fast_st), Some(_big)) = (
-                self.bundle.fast.as_ref(),
-                self.fast_stack.as_mut(),
-                self.bundle.big.as_ref(),
-            ) {
-                let fast_ev = scale_nnue_eval(pos, fast_st.evaluate(fast, pos, ply));
-                if fast_ev.abs() > self.bundle.dual_threshold {
-                    return fast_ev;
-                }
+        // Dual-Net routing (`DualNetThreshold > 0` with BOTH nets loaded):
+        //   PV nodes      -> BigNet  (accuracy where moves are actually chosen)
+        //   non-PV nodes  -> FastNet (L2-resident, ~1.9 MNPS vs ~0.4 MNPS for Deep4L)
+        // The BigNet accumulator is only synced on PV nodes: `AccStack::ensure_synced`
+        // walks back to the nearest synced ancestor and replays the recorded DirtyMoves,
+        // so skipping non-PV evaluations is correct and keeps the fast path cheap.
+        if self.bundle.dual_threshold > 0 && !is_pv && self.bundle.big.is_some() {
+            if let (Some(fast), Some(fast_st)) = (self.bundle.fast.as_ref(), self.fast_stack.as_mut()) {
+                return scale_nnue_eval(pos, fast_st.evaluate(fast, pos, ply));
             }
         }
         if let (Some(big), Some(big_st)) = (self.bundle.big.as_ref(), self.big_stack.as_mut()) {
